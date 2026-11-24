@@ -354,6 +354,9 @@ async def test_hooks_list_merges_render_endpoints(
             "both": {"event": "PreToolUse", "matcher": "Bash|apply_patch"},
             "codex-only": {"event": "SubagentStart", "matcher": None},
         },
+        "/api/config/hooks/render/antigravity-cli": {
+            "both": {"event": "PreToolUse", "matcher": "run_command"},
+        },
     }
     monkeypatch.setattr(
         cli_mod.api,
@@ -362,6 +365,7 @@ async def test_hooks_list_merges_render_endpoints(
     )
     cli_mod.cmd_hooks_list(_hook_args("list"))
     assert capsys.readouterr().out.splitlines() == [
+        "both\tantigravity-cli\tPreToolUse  [matcher=run_command]",
         "both\tclaude-code\tPreToolUse  [matcher=Bash]",
         "both\tcodex-cli\tPreToolUse  [matcher=Bash|apply_patch]",
         "codex-only\tcodex-cli\tSubagentStart",
@@ -376,6 +380,7 @@ async def test_hooks_list_keeps_rows_when_one_harness_fails(
 ):
     other_harness = next(harness for harness in cli_mod.HARNESSES if harness != failed_harness)
     responses = {
+        **{f"/api/config/hooks/render/{harness}": (200, "{}") for harness in cli_mod.HARNESSES},
         f"/api/config/hooks/render/{failed_harness}": (404, "not found"),
         f"/api/config/hooks/render/{other_harness}": (
             200,
@@ -400,6 +405,7 @@ async def test_hooks_list_empty_results_fail_only_when_every_harness_failed(
     responses = {
         "/api/config/hooks/render/claude-code": (404, "not found"),
         "/api/config/hooks/render/codex-cli": (codex_status, "{}"),
+        "/api/config/hooks/render/antigravity-cli": (codex_status, "{}"),
     }
     monkeypatch.setattr(cli_mod.api, "get", lambda path: responses[path])
 
@@ -415,4 +421,5 @@ async def test_hooks_list_empty_results_fail_only_when_every_harness_failed(
     expected = "hooks list [claude-code] failed (404): not found\n"
     if codex_status != 200:
         expected += "hooks list [codex-cli] failed (404): {}\n"
+        expected += "hooks list [antigravity-cli] failed (404): {}\n"
     assert captured.err == expected

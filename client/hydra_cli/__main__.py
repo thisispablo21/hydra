@@ -11,6 +11,9 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from hydra_cli import api
+from hydra_cli.agy import run_session_start as run_agy_session_start
+from hydra_cli.agy import run_setup as run_agy_setup
+from hydra_cli.agy import run_stop as run_agy_stop
 from hydra_cli.apply_settings import cmd_apply_settings
 from hydra_cli.author import author_fields
 from hydra_cli.codex import (
@@ -38,6 +41,7 @@ from hydra_cli.sync import (
 )
 from hydra_cli.usage import cmd_report as _run_usage_report
 from hydra_cli.usage import run_backfill
+from hydra_cli.usage_agy import run_sweep as run_agy_usage_sweep
 from hydra_cli.usage_codex import cmd_reconcile as _run_usage_reconcile
 from hydra_cli.usage_codex import cmd_sweep as _run_usage_sweep
 
@@ -464,8 +468,20 @@ def cmd_codex_setup(args: argparse.Namespace) -> None:
     sys.exit(run_codex_setup())
 
 
+def cmd_agy_session_start(args: argparse.Namespace) -> None:
+    sys.exit(run_agy_session_start())
+
+
+def cmd_agy_setup(args: argparse.Namespace) -> None:
+    sys.exit(run_agy_setup())
+
+
+def cmd_agy_stop(args: argparse.Namespace) -> None:
+    sys.exit(run_agy_stop())
+
+
 def cmd_guard(args: argparse.Namespace) -> None:
-    run_guard_main()
+    run_guard_main(args.harness)
 
 
 def _hook_cli_error(message: str) -> None:
@@ -712,6 +728,8 @@ def cmd_usage_backfill(args: argparse.Namespace) -> None:
 
 
 def cmd_usage_sweep(args: argparse.Namespace) -> None:
+    if args.harness == "antigravity-cli":
+        sys.exit(run_agy_usage_sweep(args.root, reset=args.reset))
     sys.exit(_run_usage_sweep(args))
 
 
@@ -1132,9 +1150,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ubf.add_argument("--root", help="transcript root (default ~/.claude/projects)")
     usw = usage_sub.add_parser(
-        "sweep", help="scan Codex rollouts and send new token usage to Hydra"
+        "sweep", help="scan Codex rollouts or agy transcripts and send new token usage to Hydra"
     )
-    usw.add_argument("--root", help="rollout root (default ~/.codex/sessions)")
+    usw.add_argument(
+        "--harness", choices=["codex-cli", "antigravity-cli"], default="codex-cli"
+    )
+    usw.add_argument(
+        "--root",
+        help="rollout root (default ~/.codex/sessions; agy ~/.gemini/antigravity-cli/brain)",
+    )
     usw.add_argument("--reset", action="store_true", help="re-send every rollout")
     ureconcile = usage_sub.add_parser(
         "reconcile", help="reparse and reconcile historical usage"
@@ -1161,7 +1185,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("codex-session-start", help="Codex SessionStart hook entry")
     sub.add_parser("codex-setup", help="wire the Codex SessionStart hook")
-    sub.add_parser("guard", help="deny memory writes outside a human-gated flow")
+    sub.add_parser("agy-session-start", help="agy SessionStart hook entry")
+    sub.add_parser("agy-setup", help="wire the agy Hydra hooks")
+    sub.add_parser("agy-stop", help="agy Stop hook entry (usage sweep)")
+    guard = sub.add_parser("guard", help="deny memory writes outside a human-gated flow")
+    guard.add_argument("--harness", choices=HARNESSES, help="reply shape (default Claude/Codex)")
 
     # --- doctor (instance health + stats + anomaly checks) ---
     sub.add_parser("doctor", help="diagnose this Hydra instance (health, stats, anomalies)")
@@ -1235,6 +1263,9 @@ DISPATCH = {
     ("sync", None): cmd_sync,
     ("codex-session-start", None): cmd_codex_session_start,
     ("codex-setup", None): cmd_codex_setup,
+    ("agy-session-start", None): cmd_agy_session_start,
+    ("agy-setup", None): cmd_agy_setup,
+    ("agy-stop", None): cmd_agy_stop,
     ("guard", None): cmd_guard,
     ("doctor", None): cmd_doctor,
     ("capture-remote-url", None): cmd_capture_remote_url,
@@ -1263,6 +1294,9 @@ def main() -> None:
         "apply-settings",
         "codex-session-start",
         "codex-setup",
+        "agy-session-start",
+        "agy-setup",
+        "agy-stop",
         "guard",
     }
     if args.group not in leaf_groups and not command:

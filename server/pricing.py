@@ -3,6 +3,7 @@
 Rates:
 - https://platform.claude.com/docs/en/about-claude/pricing
 - https://developers.openai.com/api/docs/pricing
+- https://aistudio.google.com/docs/pricing (was ai.google.dev/gemini-api/docs/pricing)
 
 Cost is computed HERE, at query time, and never stored on the row - so
 correcting a rate retroactively fixes every historical figure the dashboard
@@ -16,6 +17,7 @@ wrong, so unpriced rows are counted and surfaced instead.
 from __future__ import annotations
 
 import re
+from datetime import UTC, date, datetime
 from typing import NamedTuple
 
 
@@ -62,6 +64,40 @@ RATES: dict[str, Rate] = {
     "gpt-5.6-terra": Rate(2.0, 12.0),
     "gpt-5.6-luna": Rate(0.2, 1.2),
     "gpt-5.5": Rate(5.0, 30.0, fast_mult=2.5),
+    # Gemini API Standard paid tier, fetched 2026-11-24; output includes thinking
+    # tokens, caching is implicit-only (no storage charge), no context tiering.
+    # agy reports it as gemini-4-neon-<effort>; Google does not price by effort.
+    # Dated Gemini rates live in DATED_RATES below.
+    # agy's claude-<model>-<effort> ids price at the Anthropic rows above. The
+    # Google page lists no Claude rate, so Anthropic list price is a stand-in,
+    # not a confirmed agy bill.
+    "gemini-4-neon": Rate(3.0, 15.0, 0.05),
+    # Same page and fetch: Hydrogen "$1.50" input, "$7.50" output, "$0.075"
+    # cached input, undated; agy reports gemini-4-hydrogen-<effort>.
+    "gemini-4-hydrogen": Rate(1.5, 7.5, 0.05),
+}
+
+# Rates that change on a date: (first day in force, Rate), ascending, the first
+# with no lower bound. A row is priced at the rate on the UTC date of its ts -
+# the page gives no timezone. Gemini API Standard paid tier, fetched 2026-11-24:
+# carbon/argon "$2.00 through November 30, 2026" / "$4.00 starting December 1,
+# 2026" (output $10/$20, cache $0.10/$0.20); 3.8-flash "$0.75 through December
+# 31, 2026" / "$1.50 starting January 1, 2027" (output $3.75/$7.50, cache
+# $0.075/$0.15). 3.8-flash cache storage ($0.50 then $1.00 per 1M tokens per
+# hour) stays unpriced: rows carry no storage duration.
+DATED_RATES: dict[str, tuple[tuple[str, Rate], ...]] = {
+    "gemini-4-carbon": (
+        ("", Rate(2.0, 10.0, 0.05)),
+        ("2026-12-01", Rate(4.0, 20.0, 0.05)),
+    ),
+    "gemini-4-argon": (
+        ("", Rate(2.0, 10.0, 0.05)),
+        ("2026-12-01", Rate(4.0, 20.0, 0.05)),
+    ),
+    "gemini-3.8-flash": (
+        ("", Rate(0.75, 3.75)),
+        ("2027-01-01", Rate(1.5, 7.5)),
+    ),
 }
 
 # Deliberately unpriced aliases. Guardian reviews report codex-auto-review, a
@@ -99,6 +135,7 @@ WEB_SEARCH_USD_PER_1K = 10.0
 
 _SUFFIX_RE = re.compile(r"\[[^\]]*\]$")
 _DATED_RE = re.compile(r"-\d{8}$")
+_AGY_EFFORT_RE = re.compile(r"^((?:gemini|claude)-.+)-(?:low|medium|high|xhigh|max)$")
 
 
 def normalize_model(model: str) -> str:
@@ -107,16 +144,50 @@ def normalize_model(model: str) -> str:
     Handles the two shapes Claude Code actually writes: a bare alias
     ("claude-opus-5"), and a dated full id ("claude-haiku-4-5-20251001").
     Also strips a trailing "[1m]"-style routing suffix, which the transcript
-    drops but other sources (the statusline payload) carry.
+    drops but other sources (the statusline payload) carry, and agy's trailing
+    effort ("gemini-4-neon-high", "claude-opus-5-5-high").
     """
     key = _SUFFIX_RE.sub("", (model or "").strip()).lower()
-    if key in RATES:
+    if key in RATES or key in DATED_RATES:
         return key
+    effort = _AGY_EFFORT_RE.fullmatch(key)
+    if effort:
+        return effort.group(1)
     return _DATED_RE.sub("", key)
 
 
-def rate_for(model: str) -> Rate | None:
-    return RATES.get(normalize_model(model))
+def _utc_day(at: str | None) -> str | None:
+    """UTC calendar date of an ISO date or timestamp; a naive stamp is UTC."""
+    text = (at or "").strip()
+    try:
+        if len(text) == 10:
+            return date.fromisoformat(text).isoformat()
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if moment.tzinfo is not None:
+        moment = moment.astimezone(UTC)
+    return moment.date().isoformat()
+
+
+def rate_for(model: str, at: str | None = None) -> Rate | None:
+    """Rate in force for `model` at `at`, an ISO date or timestamp.
+
+    A dated model with no `at` is unpriced: guessing the period would misprice
+    every row on the other side of the switch.
+    """
+    key = normalize_model(model)
+    schedule = DATED_RATES.get(key)
+    if schedule is None:
+        return RATES.get(key)
+    day = _utc_day(at)
+    if day is None:
+        return None
+    found: Rate | None = None
+    for start, rate in schedule:
+        if day >= start:
+            found = rate
+    return found
 
 
 def tier_mult(service_tier: str | None) -> float | None:
@@ -129,6 +200,7 @@ def tier_mult(service_tier: str | None) -> float | None:
 def cost_components(
     model: str,
     *,
+    at: str | None = None,
     service_tier: str | None = None,
     input_tokens: int = 0,
     output_tokens: int = 0,
@@ -143,7 +215,7 @@ def cost_components(
     token counts: cache reads dominate token volume but bill at 0.1x, so the
     shape of the cost is nothing like the shape of the tokens.
     """
-    rate = rate_for(model)
+    rate = rate_for(model, at)
     if rate is None:
         return None
     mult = tier_mult(service_tier)
@@ -166,8 +238,8 @@ def cost_components(
 
 
 def cost_usd(
-    model: str, *, service_tier: str | None = None, **counters: int
+    model: str, *, at: str | None = None, service_tier: str | None = None, **counters: int
 ) -> float | None:
     """Price one row (or one pre-summed group). None if model or tier is unknown."""
-    parts = cost_components(model, service_tier=service_tier, **counters)
+    parts = cost_components(model, at=at, service_tier=service_tier, **counters)
     return None if parts is None else sum(parts.values())

@@ -1,12 +1,13 @@
 import json
 import re
 from datetime import UTC, datetime
+from typing import get_args
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
 from server.auth import require_auth
 from server.db import get_db
-from server.models import HookUpsert, MemoryTopic, PluginUpsert
+from server.models import HookHarness, HookUpsert, MemoryTopic, PluginUpsert
 from server.routers.memory import require_flow
 from server.services.instruction_history import append_revision, instant, now
 from server.services.memory_routing import MEMORY_WRITE_LOCK
@@ -284,7 +285,7 @@ async def list_hooks() -> dict[str, dict]:
 
 @router.get("/hooks/render/{harness}")
 async def render_hooks(harness: str) -> dict[str, dict]:
-    if harness not in ("claude-code", "codex-cli"):
+    if harness not in get_args(HookHarness):
         raise HTTPException(status_code=422, detail=f"Unsupported harness: {harness}")
     db = await get_db()
     rows = await db.execute_fetchall(

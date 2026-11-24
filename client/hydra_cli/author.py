@@ -101,6 +101,13 @@ def author_fields(
             "author_session_id": codex_session,
             "author_model": model,
         }
+    # agy exports no conversation id to its shell (1.5.16), only its own binary path.
+    if env.get("ANTIGRAVITY_AGENTAPI_EXE"):
+        return {
+            "author_harness": "antigravity-cli",
+            "author_session_id": None,
+            "author_model": model,
+        }
     return {
         "author_harness": None,
         "author_session_id": None,

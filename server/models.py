@@ -160,6 +160,9 @@ class PluginUpsert(BaseModel):
     instances: list[str] | None = None
 
 
+HookHarness = Literal["claude-code", "codex-cli", "antigravity-cli"]
+
+
 class HookUpsert(BaseModel):
     """Body for PUT /api/config/hooks/{name}: a policy hook's script and its
     settings.json wiring, upserted together.
@@ -175,7 +178,7 @@ class HookUpsert(BaseModel):
     event: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"^\S+$")
     matcher: str | None = Field(default=None, max_length=256)
     timeout: int | None = Field(default=None, ge=1, le=600)
-    wiring: dict[Literal["claude-code", "codex-cli"], HookWiring] | None = Field(
+    wiring: dict[HookHarness, HookWiring] | None = Field(
         default=None, min_length=1
     )
     enabled: bool = True

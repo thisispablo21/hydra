@@ -114,7 +114,11 @@ The `SessionStart` hook also pulls and re-renders automatically on every new Cla
 That path is for the Hydra template itself. A **policy hook** no longer needs it.
 The legacy file form, `hydra hooks put <name> <file> --event <Event>`, publishes
 for Claude Code only. The directory form uses exactly one `hook.py` or `hook.sh`
-plus `claude-code.json` and/or `codex-cli.json` wiring files. Each harness installs
+plus any of `claude-code.json`, `codex-cli.json` and `antigravity-cli.json` wiring
+files. On agy, a `PreToolUse` script denies the call by printing `{}` or exiting
+non-zero; it must print `{"decision":"ask"}` to defer to agy's permission rules
+(or `{"decision":"deny","reason":"..."}` to block), so a shared script that prints
+`{}` on success blocks every matching agy call. Each harness installs
 only its variant on SessionStart. After a new or changed Codex hook lands, run
 `/hooks` and press `t` to trust all pending hooks.
 

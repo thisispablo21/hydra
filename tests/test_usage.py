@@ -373,6 +373,103 @@ async def test_cost_is_priced_per_model_then_summed(client):
     assert body["totals"]["cost_usd"] == pytest.approx(6.0)
 
 
+async def test_agy_gemini_effort_ids_price_at_the_api_rate(client):
+    await _post(client, "s1", [
+        _msg("agy:c:1", harness="antigravity-cli", model="gemini-4-neon-high",
+             input_tokens=1_000_000, output_tokens=1_000_000,
+             cache_read_tokens=1_000_000, cache_write_1h_tokens=0),
+        _msg("agy:c:2", harness="antigravity-cli", model="gemini-4-neon-xhigh",
+             input_tokens=1_000_000, output_tokens=0,
+             cache_read_tokens=0, cache_write_1h_tokens=0),
+    ])
+    body = (await client.get("/api/usage/summary?group_by=model")).json()
+    # $3 input + $15 output + $0.15 cache read, then another $3 input.
+    assert body["totals"]["cost_usd"] == pytest.approx(21.15)
+    assert body["unpriced_models"] == []
+
+
+@pytest.mark.parametrize(
+    ("model", "day_before", "day_after", "before", "after"),
+    [
+        # 1M input + 1M output + 1M cache read each side of the switch.
+        ("gemini-4-carbon-high", "2026-11-30", "2026-12-01", 12.10, 24.20),
+        ("gemini-4-argon-low", "2026-11-30", "2026-12-01", 12.10, 24.20),
+        ("gemini-3.8-flash-low", "2026-12-31", "2027-01-01", 4.575, 9.15),
+    ],
+)
+async def test_dated_gemini_rates_price_each_row_at_its_own_date(
+    client, model, day_before, day_after, before, after
+):
+    tokens = {"input_tokens": 1_000_000, "output_tokens": 1_000_000,
+              "cache_read_tokens": 1_000_000, "cache_write_1h_tokens": 0}
+    await _post(client, "s1", [
+        _msg("agy:c:1", harness="antigravity-cli", model=model,
+             ts=f"{day_before}T23:59:59Z", **tokens),
+        _msg("agy:c:2", harness="antigravity-cli", model=model,
+             ts=f"{day_after}T00:00:00Z", **tokens),
+    ])
+    days = (await client.get("/api/usage/summary?group_by=day")).json()
+    by_day = {r["key"]: r["cost_usd"] for r in days["rows"]}
+    assert by_day == {day_before: pytest.approx(before), day_after: pytest.approx(after)}
+    # Grouping by anything but day still splits buckets at the switch.
+    models = (await client.get("/api/usage/summary?group_by=model")).json()
+    assert models["totals"]["cost_usd"] == pytest.approx(before + after)
+    assert models["unpriced_models"] == []
+
+
+async def test_dated_rate_uses_the_utc_instant_of_an_offset_timestamp(client):
+    tokens = {"input_tokens": 1_000_000, "output_tokens": 0,
+              "cache_read_tokens": 0, "cache_write_1h_tokens": 0}
+    await _post(client, "s1", [
+        # 19:30 at -05:00 is already December 1 in UTC.
+        _msg("agy:c:1", harness="antigravity-cli", model="gemini-4-carbon-high",
+             ts="2026-11-30T19:30:00-05:00", **tokens),
+        # 01:00 at +02:00 is still November 30 in UTC.
+        _msg("agy:c:2", harness="antigravity-cli", model="gemini-4-carbon-high",
+             ts="2026-12-01T01:00:00+02:00", **tokens),
+        _msg("agy:c:3", harness="antigravity-cli", model="gemini-4-carbon-high",
+             ts="2026-11-30T23:59:59.999999+00:00", **tokens),
+    ])
+    body = (await client.get("/api/usage/summary?group_by=model")).json()
+    assert body["totals"]["cost_usd"] == pytest.approx(4.0 + 2.0 + 2.0)
+
+
+async def test_agy_hydrogen_prices_at_the_api_rate(client):
+    await _post(client, "s1", [
+        _msg("agy:c:1", harness="antigravity-cli", model="gemini-4-hydrogen-xhigh",
+             input_tokens=1_000_000, output_tokens=1_000_000,
+             cache_read_tokens=1_000_000, cache_write_1h_tokens=0),
+    ])
+    body = (await client.get("/api/usage/summary?group_by=model")).json()
+    assert body["totals"]["cost_usd"] == pytest.approx(1.5 + 7.5 + 0.075)
+    assert body["unpriced_models"] == []
+
+
+async def test_agy_claude_ids_price_at_the_anthropic_rate(client):
+    await _post(client, "s1", [
+        _msg("agy:c:1", harness="antigravity-cli", model="claude-opus-5-5-high",
+             input_tokens=1_000_000, output_tokens=1_000_000,
+             cache_read_tokens=1_000_000, cache_write_1h_tokens=0),
+        _msg("agy:c:2", harness="antigravity-cli", model="claude-sonnet-5-5-low",
+             input_tokens=1_000_000, output_tokens=0,
+             cache_read_tokens=0, cache_write_1h_tokens=0),
+    ])
+    body = (await client.get("/api/usage/summary?group_by=model")).json()
+    # Opus 5.5: $4 + $20 + $0.20 cache read; Sonnet 5.5: $2 input.
+    assert body["totals"]["cost_usd"] == pytest.approx(26.20)
+    assert body["unpriced_models"] == []
+
+
+@pytest.mark.parametrize(
+    "model", ["gemini-4-neon-ultra", "gemini-pro-orchestrator", "gpt-oss-120b-medium"]
+)
+async def test_agy_ids_without_a_settled_rate_stay_unpriced(client, model):
+    await _post(client, "s1", [_msg("agy:c:1", harness="antigravity-cli", model=model)])
+    body = (await client.get("/api/usage/summary?group_by=model")).json()
+    assert body["unpriced_models"] == [model]
+    assert body["totals"]["unpriced_messages"] == 1
+
+
 async def test_cost_components_split_by_token_kind(client):
     """Token volume and cost have different shapes - cache reads dominate one and
     not the other - so the split is computed server-side from the same rates."""

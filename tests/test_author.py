@@ -95,6 +95,18 @@ def test_no_session_has_no_authorship(tmp_path: Path):
     }
 
 
+def test_agy_shell_is_attributed_without_a_session(tmp_path: Path):
+    # Env names agy 1.5.16 exports to run_command; no conversation id among them.
+    env = {"ANTIGRAVITY_AGENTAPI_EXE": "/usr/local/bin/agy", "ANTIGRAVITY_LS_ADDRESS": "x"}
+    kwargs = {"claude_root": tmp_path / "claude", "codex_root": tmp_path / "codex"}
+    assert author_fields(env, model="gemini-4-neon-high", **kwargs) == {
+        "author_harness": "antigravity-cli",
+        "author_session_id": None,
+        "author_model": "gemini-4-neon-high",
+    }
+    assert author_fields(env, model=None, **kwargs)["author_model"] is None
+
+
 def test_model_override_wins(tmp_path: Path):
     root = tmp_path / "claude"
     _write_records(

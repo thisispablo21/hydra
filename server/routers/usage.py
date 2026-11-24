@@ -54,6 +54,14 @@ _PROJECT_SQL = (
     " 'unregistered')"
 )
 
+# The pricing day for dated rates. UTC stamps group by their date; a stamp
+# with another offset (or none) is passed whole, and pricing converts it to
+# UTC - SQLite's date() rounds fractional seconds, which can cross midnight.
+_PRICE_DAY_SQL = (
+    "CASE WHEN substr(u.ts, -1) = 'Z' OR substr(u.ts, -6) = '+00:00'"
+    " THEN substr(u.ts, 1, 10) ELSE u.ts END"
+)
+
 _GROUP_SQL: dict[str, str] = {
     "day": "substr(u.ts, 1, 10)",
     "model": "u.model",
@@ -308,7 +316,7 @@ def _fold(
     *,
     flag_unpriced: bool = True,
 ) -> None:
-    """Accumulate one (key, model, service_tier) bucket into a group row.
+    """Accumulate one (key, day, model, service_tier) bucket into a group row.
 
     Cost has to be summed per model and tier, because the rate table is per
     model and the tier multiplies it - a group that mixes either cannot be
@@ -336,11 +344,12 @@ async def usage_summary(
 ):
     """Grouped token totals plus reconstructed cost.
 
-    Rows are aggregated in SQL per (group key, model, service_tier) and folded
-    in Python, so each model's counters are priced at its own rate before being
-    summed into the group. The tier is in the key for the same reason the model
-    is: it scales the bill, so a group mixing tiers cannot be priced from its
-    summed counters. Messages on a model the rate table doesn't know contribute
+    Rows are aggregated in SQL per (group key, day, model, service_tier) and
+    folded in Python, so each model's counters are priced at its own rate before
+    being summed into the group. The tier is in the key for the same reason the
+    model is: it scales the bill, so a group mixing tiers cannot be priced from
+    its summed counters. The day is there for dated rates (`pricing.DATED_RATES`).
+    Messages on a model the rate table doesn't know contribute
     their tokens but no cost, and are counted in `unpriced_messages` - unless
     the model is in `pricing.KNOWN_UNPRICED`, which is reported separately.
     """
@@ -365,10 +374,10 @@ async def usage_summary(
 
     sums = ", ".join(f"SUM(u.{c}) AS {c}" for c in _COUNTERS)
     rows = await db.execute_fetchall(
-        f"SELECT {key_sql} AS key, u.model AS model,"
+        f"SELECT {key_sql} AS key, {_PRICE_DAY_SQL} AS day, u.model AS model,"
         f" u.service_tier AS service_tier, COUNT(*) AS messages, {sums}"
         f" FROM usage_messages u{where_sql}"
-        " GROUP BY key, u.model, u.service_tier",
+        " GROUP BY key, day, u.model, u.service_tier",
         params,
     )
 
@@ -380,6 +389,7 @@ async def usage_summary(
         bucket = dict(row)
         parts = pricing.cost_components(
             bucket["model"],
+            at=bucket["day"],
             service_tier=bucket["service_tier"],
             input_tokens=bucket["input_tokens"],
             output_tokens=bucket["output_tokens"],

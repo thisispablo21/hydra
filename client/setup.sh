@@ -42,3 +42,4 @@ fi
 export SCRIPT_DIR CLAUDE_DIR HYDRA_URL HYDRA_REPO_PATH
 bash "$SCRIPT_DIR/setup_claude.sh"
 bash "$SCRIPT_DIR/setup_codex.sh"
+bash "$SCRIPT_DIR/setup_agy.sh"

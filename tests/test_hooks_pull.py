@@ -9,6 +9,8 @@ missing file exits 2 and PreToolUse reads exit 2 as "block".
 from __future__ import annotations
 
 import json
+import shlex
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -471,3 +473,153 @@ def test_codex_pull_refuses_unsafe_script_target(
         "managed": [],
         "dropped": [],
     }
+
+
+@pytest.fixture
+def agy_pull_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from hydra_cli import agy as agy_mod
+
+    gemini = tmp_path / "gemini"
+    fake = FakePull()
+    fake.harness = "antigravity-cli"
+    monkeypatch.setattr(hooks_mod, "gemini_dir", lambda: gemini)
+    monkeypatch.setattr(agy_mod, "gemini_dir", lambda: gemini)
+    monkeypatch.setattr(hooks_mod.api, "get", fake.get)
+    monkeypatch.delenv("HYDRA_POLICY_HOOKS_DISABLE", raising=False)
+    monkeypatch.setenv("HYDRA_INSTANCE_ID", "pi")
+    return fake, gemini / "config", gemini / "config" / "hooks.json"
+
+
+def test_agy_pull_writes_named_keys_in_agy_shapes_and_keeps_foreign(agy_pull_env):
+    fake, config, path = agy_pull_env
+    foreign = {"mine": {"PreToolUse": [{"matcher": "*", "hooks": [{"command": "x"}]}]}}
+    hydra = {"hydra": {"Stop": [{"type": "command", "command": "python -m hydra_cli agy-stop"}]}}
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({**foreign, **hydra}))
+    fake.served = {
+        "guard": spec(matcher="run_command"),
+        "any": spec(),
+        "role": spec(event="Stop", matcher="ignored", timeout=5),
+    }
+
+    assert hooks_mod.run_pull("antigravity-cli") == 0
+    data = json.loads(path.read_text())
+    assert data["mine"] == foreign["mine"] and data["hydra"] == hydra["hydra"]
+    entry = {
+        "type": "command",
+        "command": 'python "$HOME/.gemini/config/hooks/guard.py"'
+        + hooks_mod._AGY_RUNTIME_FALLBACK,
+        "timeout": 10,
+    }
+    assert data["hydra-policy-guard"] == {
+        "PreToolUse": [{"matcher": "run_command", "hooks": [entry]}]
+    }
+    assert data["hydra-policy-any"]["PreToolUse"][0]["matcher"] == "*"
+    assert data["hydra-policy-role"] == {
+        "Stop": [
+            {
+                "type": "command",
+                "command": 'python "$HOME/.gemini/config/hooks/role.py"',
+                "timeout": 5,
+            }
+        ]
+    }
+    assert (config / "hooks" / "guard.py").read_text() == GOOD
+    first = path.read_bytes()
+    assert hooks_mod.run_pull("antigravity-cli") == 0
+    assert path.read_bytes() == first
+
+
+def test_agy_pull_keeps_a_user_disabled_policy_group(agy_pull_env):
+    fake, _config, path = agy_pull_env
+    fake.served = {"guard": spec(matcher="run_command")}
+    assert hooks_mod.run_pull("antigravity-cli") == 0
+    data = json.loads(path.read_text())
+    data["hydra-policy-guard"]["enabled"] = False
+    path.write_text(json.dumps(data))
+    fake.served = {"guard": spec(matcher="run_command", timeout=20)}
+    assert hooks_mod.run_pull("antigravity-cli") == 0
+    group = json.loads(path.read_text())["hydra-policy-guard"]
+    assert group["enabled"] is False
+    assert group["PreToolUse"][0]["hooks"][0]["timeout"] == 20
+
+
+def test_agy_pull_drops_key_then_prunes_script_next_pull(agy_pull_env):
+    fake, config, path = agy_pull_env
+    fake.served = {"guard": spec(), "role": spec(event="Stop")}
+    hooks_mod.run_pull("antigravity-cli")
+    fake.served = {"guard": spec()}
+    hooks_mod.run_pull("antigravity-cli")
+    assert "hydra-policy-role" not in json.loads(path.read_text())
+    assert (config / "hooks" / "role.py").exists()
+    assert json.loads((config / ".hydra-hooks.json").read_text()) == {
+        "managed": ["guard.py"],
+        "dropped": ["role.py"],
+    }
+    hooks_mod.run_pull("antigravity-cli")
+    assert not (config / "hooks" / "role.py").exists()
+
+
+def test_agy_pull_refuses_unowned_key_until_adopt(agy_pull_env):
+    fake, config, path = agy_pull_env
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"hydra-policy-guard": {"Stop": []}}))
+    fake.served = {"guard": spec()}
+    assert hooks_mod.run_pull("antigravity-cli") == 1
+    assert json.loads(path.read_text()) == {"hydra-policy-guard": {"Stop": []}}
+    assert not (config / "hooks" / "guard.py").exists()
+    assert hooks_mod.run_pull("antigravity-cli", adopt=True) == 0
+    assert "PreToolUse" in json.loads(path.read_text())["hydra-policy-guard"]
+
+
+@pytest.mark.parametrize("mode", ["empty", "disabled"])
+def test_agy_pull_empty_or_disabled_unwires_without_pruning(agy_pull_env, monkeypatch, mode):
+    fake, config, path = agy_pull_env
+    fake.served = {"guard": spec()}
+    hooks_mod.run_pull("antigravity-cli")
+    data = json.loads(path.read_text())
+    data["mine"] = {"Stop": []}
+    path.write_text(json.dumps(data))
+    if mode == "empty":
+        fake.served = {}
+    else:
+        monkeypatch.setenv("HYDRA_POLICY_HOOKS_DISABLE", "1")
+    assert hooks_mod.run_pull("antigravity-cli") == 0
+    assert json.loads(path.read_text()) == {"mine": {"Stop": []}}
+    assert (config / "hooks" / "guard.py").exists()
+
+
+def test_agy_pull_refuses_symlinked_hooks_file(agy_pull_env, tmp_path: Path):
+    fake, _config, path = agy_pull_env
+    real = tmp_path / "real.json"
+    real.write_text("{}")
+    path.parent.mkdir(parents=True)
+    path.symlink_to(real)
+    fake.served = {"guard": spec()}
+    assert hooks_mod.run_pull("antigravity-cli") == 1
+    assert real.read_text() == "{}"
+
+
+@pytest.mark.parametrize(
+    ("script", "status", "out"),
+    [
+        ("exit 0", 0, ""),
+        ("exit 2", 2, ""),
+        ('echo \'{"decision":"deny"}\'', 0, '{"decision":"deny"}\n'),
+    ],
+)
+def test_agy_runtime_fallback_only_answers_a_missing_interpreter(
+    tmp_path: Path, script: str, status: int, out: str
+):
+    """agy denies on any non-zero exit; 127 alone becomes ask."""
+    fallback = hooks_mod._AGY_RUNTIME_FALLBACK
+    missing = subprocess.run(
+        ["sh", "-c", "no-such-interpreter-xyz x.py" + fallback],
+        capture_output=True, text=True, check=False,
+    )
+    assert (missing.returncode, missing.stdout) == (0, '{"decision":"ask"}\n')
+    ran = subprocess.run(
+        ["sh", "-c", f"sh -c {shlex.quote(script)}" + fallback],
+        capture_output=True, text=True, check=False,
+    )
+    assert (ran.returncode, ran.stdout) == (status, out)

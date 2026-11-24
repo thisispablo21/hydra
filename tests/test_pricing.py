@@ -79,8 +79,8 @@ def test_sonnet_5_uses_permanent_rates():
 
 def test_gpt_6_1_sol_rates_and_fast_tier():
     base = dict(input_tokens=1_000_000, output_tokens=1_000_000, cache_read_tokens=1_000_000)
-    std = pricing.cost_components("gpt-6.1-sol", service_tier="default", **base)
-    fast = pricing.cost_components("gpt-6.1-sol", service_tier="priority", **base)
+    std = pricing.cost_components("gpt-6.1-sol", at=None, service_tier="default", **base)
+    fast = pricing.cost_components("gpt-6.1-sol", at=None, service_tier="priority", **base)
 
     assert std is not None and fast is not None
     assert (std["input"], std["cache_read"], std["output"]) == pytest.approx((2.0, 0.1, 10.0))
@@ -97,6 +97,63 @@ def test_sol_cache_reads_use_standard_multiplier():
 def test_unknown_model_stays_unpriced():
     assert pricing.rate_for("model-from-the-future") is None
     assert pricing.cost_components("model-from-the-future") is None
+
+
+@pytest.mark.parametrize(
+    ("agy_id", "key"),
+    [
+        ("claude-opus-5-5-high", "claude-opus-5-5"),
+        ("claude-opus-5-5-low", "claude-opus-5-5"),
+        ("claude-sonnet-5-5-medium", "claude-sonnet-5-5"),
+        ("gemini-4-carbon-high", "gemini-4-carbon"),
+        ("gemini-3.8-flash-low", "gemini-3.8-flash"),
+    ],
+)
+def test_agy_effort_suffix_normalises_to_the_rate_key(agy_id, key):
+    assert pricing.normalize_model(agy_id) == key
+
+
+def test_agy_claude_id_gets_the_anthropic_rate():
+    assert pricing.rate_for("claude-opus-5-5-high") == pricing.RATES["claude-opus-5-5"]
+    assert pricing.rate_for("claude-sonnet-5-5-low") == pricing.RATES["claude-sonnet-5-5"]
+
+
+@pytest.mark.parametrize(
+    ("model", "last_old", "first_new", "old_in", "new_in"),
+    [
+        ("gemini-4-carbon", "2026-11-30T23:59:59Z", "2026-12-01T00:00:00Z", 2.0, 4.0),
+        ("gemini-4-argon", "2026-11-30T23:59:59Z", "2026-12-01T00:00:00Z", 2.0, 4.0),
+        ("gemini-3.8-flash", "2026-12-31T23:59:59Z", "2027-01-01T00:00:00Z", 0.75, 1.5),
+    ],
+)
+def test_dated_rate_switches_on_its_date(model, last_old, first_new, old_in, new_in):
+    old_rate = pricing.rate_for(model, last_old)
+    new_rate = pricing.rate_for(model, first_new)
+    assert old_rate is not None and new_rate is not None
+    assert (old_rate.input, new_rate.input) == (old_in, new_in)
+    assert new_rate.output == 2 * old_rate.output
+    assert pricing.cost_usd(model, at="2026-01-01", input_tokens=1_000_000) == old_in
+
+
+@pytest.mark.parametrize(
+    ("at", "day"),
+    [
+        ("2026-11-30T19:30:00-05:00", "2026-12-01"),
+        ("2026-12-01T01:00:00+02:00", "2026-11-30"),
+        ("2026-11-30T23:59:59.999999Z", "2026-11-30"),
+        ("2026-11-30T23:59:59", "2026-11-30"),
+        ("2026-11-30", "2026-11-30"),
+        ("garbage", None),
+        ("2026-13-99", None),
+    ],
+)
+def test_utc_day_normalises_offsets(at, day):
+    assert pricing._utc_day(at) == day
+
+
+def test_dated_rate_without_a_timestamp_is_unpriced():
+    assert pricing.rate_for("gemini-4-carbon") is None
+    assert pricing.cost_components("gemini-3.8-flash-low", input_tokens=1) is None
 
 
 def test_model_suffix_normalisation_is_unchanged():
@@ -125,8 +182,8 @@ def test_fast_mode_doubles_every_component():
         cache_read_tokens=1_000_000,
         cache_write_5m_tokens=1_000_000,
     )
-    std = pricing.cost_components("gpt-6-astra", service_tier="default", **base)
-    fast = pricing.cost_components("gpt-6-astra", service_tier="priority", **base)
+    std = pricing.cost_components("gpt-6-astra", at=None, service_tier="default", **base)
+    fast = pricing.cost_components("gpt-6-astra", at=None, service_tier="priority", **base)
 
     assert std is not None and fast is not None
     for part, value in std.items():
