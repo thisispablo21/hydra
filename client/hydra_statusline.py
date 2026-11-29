@@ -36,7 +36,7 @@ TAIL_BYTES = 256 * 1024
 USAGE_FILE = os.path.join(os.path.expanduser("~"), ".claude", "hydra-usage.json")
 USAGE_WINDOWS = ("five_hour", "seven_day")
 USAGE_AMBER = 70
-USAGE_RED = 90  # the line the planned usage-guard (#472) refuses new agents at
+USAGE_RED = 90  # the line usage-guard (agent-config) refuses new agents at
 # Readings whose resets_at lie closer than this belong to the same window.
 SAME_WINDOW_S = 600
 
