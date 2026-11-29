@@ -1,4 +1,5 @@
-"""Hydra status line: model, context bar, split warning, prompt-cache countdown.
+"""Hydra status line: model, context bar, split warning, prompt-cache countdown,
+5-hour usage meter.
 
 Reads Claude Code's status-line payload on stdin. Stdlib only and imported from
 nothing - it runs on every assistant message, so `python -m hydra_cli` (95ms of
@@ -12,6 +13,9 @@ Two segments beyond the context bar:
     exposes the cache TTL, so it comes from the transcript: the last API
     response's `message.usage.cache_creation` says which bucket was written
     (1h or 5m), and the request that wrote it is the anchor.
+  * `5h 42%` of the claude.ai 5-hour usage limit, from `rate_limits`, with the
+    reset clock from 70%. Every run also writes the meter to `USAGE_FILE`, the
+    only place a hook or a session can read it (Sisyphus #472).
 """
 
 from __future__ import annotations
@@ -29,6 +33,12 @@ from typing import Any
 SPLIT_TOKENS = 250_000
 AMBER_MINUTES = 10
 TAIL_BYTES = 256 * 1024
+USAGE_FILE = os.path.join(os.path.expanduser("~"), ".claude", "hydra-usage.json")
+USAGE_WINDOWS = ("five_hour", "seven_day")
+USAGE_AMBER = 70
+USAGE_RED = 90  # the line the planned usage-guard (#472) refuses new agents at
+# Readings whose resets_at lie closer than this belong to the same window.
+SAME_WINDOW_S = 600
 
 RESET = "\033[0m"
 RED = "\033[1;31m"
@@ -151,7 +161,89 @@ def _cache_segment(payload: dict[str, Any], now: datetime) -> str | None:
     return f"{color}⧗ {minutes}m{RESET}"
 
 
-def render(payload: dict[str, Any], now: datetime | None = None) -> str:
+def _reading(entry: Any) -> dict[str, float] | None:
+    if not isinstance(entry, dict):
+        return None
+    try:
+        pct = float(entry["used_percentage"])
+        resets = float(entry["resets_at"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return {"used_percentage": pct, "resets_at": resets}
+
+
+def merge_meter(
+    stored: dict[str, Any], payload: dict[str, Any], now: datetime, session_id: str
+) -> dict[str, Any]:
+    """Fold this session's reading into the stored meter, per window.
+
+    Every open session re-renders every `refreshInterval` with its OWN last
+    reading, so an idle session would overwrite a fresh value with an old one.
+    Within one window the percentage only rises, so the highest reading of the
+    newest window is also the newest: an older window or a lower percentage in
+    the same window never replaces what is stored.
+    """
+    limits = payload.get("rate_limits")
+    limits = limits if isinstance(limits, dict) else {}
+    merged = dict(stored)
+    for window in USAGE_WINDOWS:
+        new = _reading(limits.get(window))
+        if new is None:
+            continue
+        old = _reading(stored.get(window))
+        if old is not None:
+            if new["resets_at"] < old["resets_at"] - SAME_WINDOW_S:
+                continue  # an earlier window
+            same = new["resets_at"] <= old["resets_at"] + SAME_WINDOW_S
+            if same and new["used_percentage"] <= old["used_percentage"]:
+                continue
+        merged[window] = {
+            **new,
+            "seen_at": int(now.timestamp()),
+            "session_id": session_id,
+        }
+    return merged
+
+
+def update_meter(payload: dict[str, Any], now: datetime, path: str = USAGE_FILE) -> dict[str, Any]:
+    """Merge into `path` and write it atomically when it changed; return the meter."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            stored = json.load(fh)
+    except (OSError, ValueError):
+        stored = {}
+    if not isinstance(stored, dict):
+        stored = {}
+    session_id = payload.get("session_id")
+    merged = merge_meter(stored, payload, now, session_id if isinstance(session_id, str) else "")
+    if merged != stored:
+        tmp = f"{path}.{os.getpid()}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(merged, fh, indent=2)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+    return merged
+
+
+def _usage_segment(meter: dict[str, Any], now: datetime) -> str | None:
+    reading = _reading(meter.get("five_hour"))
+    if reading is None or reading["resets_at"] <= now.timestamp():
+        return None
+    pct = int(reading["used_percentage"])
+    if pct < USAGE_AMBER:
+        return f"{DIM}5h {pct}%{RESET}"
+    reset = datetime.fromtimestamp(reading["resets_at"]).strftime("%H:%M")
+    color = RED if pct >= USAGE_RED else AMBER
+    return f"{color}5h {pct}% ↻{reset}{RESET}"
+
+
+def render(
+    payload: dict[str, Any],
+    now: datetime | None = None,
+    meter: dict[str, Any] | None = None,
+) -> str:
     now = now or datetime.now(UTC)
     model, pct, tokens = "", 0, 0
     entry = payload.get("model")
@@ -180,6 +272,13 @@ def render(payload: dict[str, Any], now: datetime | None = None) -> str:
         cache = None
     if cache:
         parts.append(cache)
+    try:
+        shown = meter if meter is not None else payload.get("rate_limits") or {}
+        usage = _usage_segment(shown, now)
+    except Exception:
+        usage = None
+    if usage:
+        parts.append(usage)
     return "  ".join(parts)
 
 
@@ -190,8 +289,13 @@ def main() -> None:
         payload = {}
     if not isinstance(payload, dict):
         payload = {}
+    now = datetime.now(UTC)
     try:
-        print(render(payload))
+        meter = update_meter(payload, now)
+    except Exception:
+        meter = None
+    try:
+        print(render(payload, now, meter))
     except Exception:
         print("[statusline]")
 

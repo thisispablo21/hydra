@@ -9,7 +9,7 @@ Shared Claude Code configuration - personal rules and hook settings synced acros
 | `settings.json` | Hydra hooks template (event and sync commands; `__HYDRA_REPO_PATH__` placeholder) |
 | `settings.user.template.json` | Default user preferences (`effortLevel`, `attribution`, `statusLine`, …) |
 | `hydra_statusline.sh` | Status-line launcher installed to `~/.claude/hydra_statusline.sh` (Hydra-owned - overwritten on every run) |
-| `hydra_statusline.py` | Status-line renderer: context bar, 250k split warning, prompt-cache countdown |
+| `hydra_statusline.py` | Status-line renderer: context bar, 250k split warning, prompt-cache countdown, 5-hour usage meter (also written to `~/.claude/hydra-usage.json`) |
 | `setup.sh` | Pip-installs `hydra_cli` and renders `~/.claude/settings.json` from the layers above |
 
 ## How Claude Code loads configuration

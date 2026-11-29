@@ -179,3 +179,89 @@ def test_malformed_payload_still_renders():
     assert statusline.render(
         {"model": "opus", "context_window": {"used_percentage": "x"}}, now=NOW
     ).endswith("0%")
+
+
+# --- 5-hour usage meter (Sisyphus #472) ---
+
+RESETS = NOW.timestamp() + 2 * 3600
+
+
+def _limits(pct: float, resets: float = RESETS, week: float | None = None) -> dict:
+    limits = {"five_hour": {"used_percentage": pct, "resets_at": resets}}
+    if week is not None:
+        limits["seven_day"] = {"used_percentage": week, "resets_at": resets + 86400}
+    return {"rate_limits": limits, "session_id": "s-1"}
+
+
+def test_usage_segment_below_amber_has_no_clock():
+    out = statusline.render(_payload(**_limits(42.6)), now=NOW)
+    assert "5h 42%" in out
+    assert "↻" not in out
+
+
+@pytest.mark.parametrize(("pct", "color"), [(70, "AMBER"), (89.9, "AMBER"), (90, "RED")])
+def test_usage_segment_colors_and_reset_clock(pct, color):
+    out = statusline.render(_payload(**_limits(pct)), now=NOW)
+    clock = datetime.fromtimestamp(RESETS).strftime("%H:%M")
+    assert f"5h {int(pct)}% ↻{clock}" in out
+    assert getattr(statusline, color) + "5h" in out
+
+
+def test_usage_segment_absent_once_the_window_has_reset():
+    out = statusline.render(_payload(**_limits(95, resets=NOW.timestamp() - 1)), now=NOW)
+    assert "5h" not in out
+
+
+def test_render_prefers_the_merged_meter_over_the_payload():
+    """An idle session's own reading is old; the file holds the freshest."""
+    meter = {"five_hour": {"used_percentage": 81, "resets_at": RESETS}}
+    out = statusline.render(_payload(**_limits(40)), now=NOW, meter=meter)
+    assert "5h 81%" in out
+
+
+def _merge(stored: dict, pct: float, resets: float = RESETS, week: float | None = None):
+    return statusline.merge_meter(stored, _limits(pct, resets, week), NOW, "s-2")
+
+
+def test_merge_takes_a_higher_reading_in_the_same_window():
+    stored = _merge({}, 40)
+    merged = _merge(stored, 55, resets=RESETS + 30)  # resets_at jitter stays one window
+    assert merged["five_hour"]["used_percentage"] == 55
+    assert merged["five_hour"]["session_id"] == "s-2"
+    assert merged["five_hour"]["seen_at"] == int(NOW.timestamp())
+
+
+def test_merge_keeps_the_stored_value_against_a_lower_or_older_reading():
+    stored = _merge({}, 60)
+    assert _merge(stored, 35) == stored  # a stale idle session in the same window
+    assert _merge(stored, 99, resets=RESETS - 5 * 3600) == stored  # an earlier window
+
+
+def test_merge_a_new_window_replaces_even_when_lower():
+    stored = _merge({}, 97, resets=NOW.timestamp() - 60)
+    merged = _merge(stored, 3, resets=RESETS + 3 * 3600)
+    assert merged["five_hour"]["used_percentage"] == 3
+
+
+def test_merge_windows_are_independent_and_absent_ones_untouched():
+    stored = _merge({}, 50, week=20)
+    merged = statusline.merge_meter(stored, {"rate_limits": {}}, NOW, "s-3")
+    assert merged == stored
+    merged = _merge(stored, 50, week=21)
+    assert merged["seven_day"]["used_percentage"] == 21
+    assert merged["five_hour"] == stored["five_hour"]
+
+
+def test_update_meter_writes_and_survives_a_corrupt_file(tmp_path):
+    path = tmp_path / "hydra-usage.json"
+    path.write_text("{not json", encoding="utf-8")
+    meter = statusline.update_meter(_limits(44), NOW, str(path))
+    assert json.loads(path.read_text(encoding="utf-8")) == meter
+    assert meter["five_hour"]["used_percentage"] == 44
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_update_meter_without_rate_limits_writes_nothing(tmp_path):
+    path = tmp_path / "hydra-usage.json"
+    assert statusline.update_meter(_payload(), NOW, str(path)) == {}
+    assert not path.exists()
