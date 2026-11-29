@@ -265,3 +265,35 @@ def test_update_meter_without_rate_limits_writes_nothing(tmp_path):
     path = tmp_path / "hydra-usage.json"
     assert statusline.update_meter(_payload(), NOW, str(path)) == {}
     assert not path.exists()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"used_percentage": float("nan"), "resets_at": RESETS},
+        {"used_percentage": 95, "resets_at": float("inf")},
+        {"used_percentage": 95, "resets_at": RESETS * 1000},  # milliseconds
+        {"used_percentage": 150, "resets_at": RESETS},
+        {"used_percentage": -5, "resets_at": RESETS},
+        {"used_percentage": True, "resets_at": RESETS},
+        {"used_percentage": "95", "resets_at": RESETS},
+    ],
+)
+def test_implausible_readings_are_ignored_both_ways(bad):
+    """A bad reading never replaces a stored one, and a bad stored one never
+    blocks the next real reading nor shows in the line (#472 review)."""
+    stored = _merge({}, 50)
+    assert statusline.merge_meter(stored, {"rate_limits": {"five_hour": bad}}, NOW, "s") == stored
+    healed = _merge({"five_hour": bad}, 12)
+    assert healed["five_hour"]["used_percentage"] == 12
+    assert "5h" not in statusline.render(_payload(), now=NOW, meter={"five_hour": bad})
+
+
+def test_update_meter_leaves_no_tmp_file_when_the_replace_fails(tmp_path, monkeypatch):
+    def refuse(*_):
+        raise OSError("busy")
+
+    monkeypatch.setattr(statusline.os, "replace", refuse)
+    meter = statusline.update_meter(_limits(44), NOW, str(tmp_path / "hydra-usage.json"))
+    assert meter["five_hour"]["used_percentage"] == 44
+    assert not list(tmp_path.iterdir())

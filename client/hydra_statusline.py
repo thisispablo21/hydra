@@ -20,7 +20,9 @@ Two segments beyond the context bar:
 
 from __future__ import annotations
 
+import contextlib
 import json
+import math
 import os
 import sys
 from datetime import UTC, datetime
@@ -39,6 +41,9 @@ USAGE_AMBER = 70
 USAGE_RED = 90  # the line usage-guard (agent-config) refuses new agents at
 # Readings whose resets_at lie closer than this belong to the same window.
 SAME_WINDOW_S = 600
+# A reset further ahead than this is not a reading of that window (a millisecond
+# or infinite resets_at would otherwise freeze the meter for good).
+USAGE_HORIZON_S = {"five_hour": 6 * 3600, "seven_day": 8 * 86400}
 
 RESET = "\033[0m"
 RED = "\033[1;31m"
@@ -161,13 +166,22 @@ def _cache_segment(payload: dict[str, Any], now: datetime) -> str | None:
     return f"{color}⧗ {minutes}m{RESET}"
 
 
-def _reading(entry: Any) -> dict[str, float] | None:
+def _number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return float(value) if math.isfinite(value) else None
+
+
+def _reading(entry: Any, window: str, now: datetime) -> dict[str, float] | None:
+    """A plausible reading or None: a finite percentage from 0 to 100 and a reset
+    no further ahead than the window can lie."""
     if not isinstance(entry, dict):
         return None
-    try:
-        pct = float(entry["used_percentage"])
-        resets = float(entry["resets_at"])
-    except (KeyError, TypeError, ValueError):
+    pct = _number(entry.get("used_percentage"))
+    resets = _number(entry.get("resets_at"))
+    if pct is None or resets is None or not 0 <= pct <= 100:
+        return None
+    if resets > now.timestamp() + USAGE_HORIZON_S[window]:
         return None
     return {"used_percentage": pct, "resets_at": resets}
 
@@ -187,10 +201,10 @@ def merge_meter(
     limits = limits if isinstance(limits, dict) else {}
     merged = dict(stored)
     for window in USAGE_WINDOWS:
-        new = _reading(limits.get(window))
+        new = _reading(limits.get(window), window, now)
         if new is None:
             continue
-        old = _reading(stored.get(window))
+        old = _reading(stored.get(window), window, now)
         if old is not None:
             if new["resets_at"] < old["resets_at"] - SAME_WINDOW_S:
                 continue  # an earlier window
@@ -222,13 +236,14 @@ def update_meter(payload: dict[str, Any], now: datetime, path: str = USAGE_FILE)
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(merged, fh, indent=2)
             os.replace(tmp, path)
-        except OSError:
-            pass
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
     return merged
 
 
 def _usage_segment(meter: dict[str, Any], now: datetime) -> str | None:
-    reading = _reading(meter.get("five_hour"))
+    reading = _reading(meter.get("five_hour"), "five_hour", now)
     if reading is None or reading["resets_at"] <= now.timestamp():
         return None
     pct = int(reading["used_percentage"])
