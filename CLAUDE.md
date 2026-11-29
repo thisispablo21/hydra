@@ -52,7 +52,7 @@ The file tree and the detailed patterns are not loaded at session start. Read th
 | token usage, pricing, `/usage` page and palette | `KEY_PATTERNS.md`: Token usage, `/usage` chart palette |
 | `hydra doctor`, `/debug-hydra` | `KEY_PATTERNS.md`: Instance diagnostics |
 | Remote Control URL capture, Stop hook | `KEY_PATTERNS.md`: Remote Control URL capture |
-| `apply-settings`, status line, cache countdown | `KEY_PATTERNS.md`: Settings render, The status line |
+| `apply-settings`, status line, cache countdown, 5-hour usage meter | `KEY_PATTERNS.md`: Settings render, The status line |
 | auth, body-size limits, DB access, editor deep-links | `KEY_PATTERNS.md`: Auth, Body size limits, DB access, Editor deep-links |
 
 ## Conventions
