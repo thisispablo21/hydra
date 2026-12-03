@@ -88,6 +88,7 @@ scripts/
   publish_skills.sh     - Entry point for seeding client/skills/ into the skills store
   publish_skills.py     - Stdlib-only skill source validation and publisher; sends the
                           hydra-cli User-Agent (Cloudflare answers 403 error 1010 without one)
+  simulate_sessions.sh  - Posts fake hook events for several instances to a server (dev demo)
 static/
   index.html, app.js   - Sessions dashboard (/); archive, Recent Events chip filter
   memory.html, memory.js, memory.css - Memory dashboard (/memory); browse, delete, copy, move,
@@ -149,6 +150,17 @@ tests/
                         reconciliation, batching and redacted rollout corpus canary
   test_usage_report.py - `usage report`: record→message dedupe, subagent discovery,
                         symlinked workflow dirs, offsets (failure, partial line, truncation)
+  test_apply_settings.py - `apply-settings`: layer merge, migrations, user-file scaffold
+  test_author.py     - `author_fields`: harness/session/model of the last writer from transcripts
+  test_body_limit.py - Per-path request body size cap (413 on overrun)
+  test_instruction_history.py - Append-only CLAUDE.md revisions and historical reads
+  test_memory_list_cli.py - `hydra memory list` scoping and output; default scope never registers
+  test_memory_routing.py - Server topic catalog and per-memory routing (omission, null, empty)
+  test_memory_routing_client.py - Client side of routing: snapshot pull and `memory_routing` helpers
+  test_path_traversal.py - Encoded-path-traversal reject middleware, driven on a raw ASGI scope
+  test_pricing.py     - Per-model rate table and cost components (`server/pricing.py`)
+  test_session_remote_url.py - Per-session Remote Control URL endpoint
+  memory_dashboard.mjs - `node tests/memory_dashboard.mjs`: memory page JS in a vm, no browser
 schema.sql            - DDL; sessions.archived_at, memories project_slug FK + UNIQUE(name)
                         (inline; db._migrate installs it on legacy DBs - see Key Patterns),
                         skills + skill_variants,

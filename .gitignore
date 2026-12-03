@@ -9,3 +9,4 @@ venv/
 archive/
 .pytest_cache/
 docs/
+*.egg-info/

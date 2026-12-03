@@ -55,6 +55,12 @@ The file tree and the detailed patterns are not loaded at session start. Read th
 | `apply-settings`, status line, cache countdown, 5-hour usage meter | `KEY_PATTERNS.md`: Settings render, The status line |
 | auth, body-size limits, DB access, editor deep-links | `KEY_PATTERNS.md`: Auth, Body size limits, DB access, Editor deep-links |
 
+## Fork and deploy
+
+- `origin` is the fork `thisispablo21/hydra`; `upstream` (`cesarc09/hydra`, laptop only) is merged, never pushed to. A merge keeps our CLAUDE.md (`git checkout --ours`) and ports upstream's hunks into KEY_PATTERNS.md and PROJECT_LAYOUT.md. README, ONBOARDING and ROADMAP are upstream-owned: not edited here.
+- Branch work goes into a `git worktree`, never a checkout in this clone: every hook on the machine imports from it.
+- "Deploy hydra": routine in project memory `hydra-deploy-runbook`; hosting in the cursus repo, brain-pablo21 machine README, "Hosting model". Open work: Sisyphus, project hydra.
+
 ## Conventions
 
 - Keep it simple. No speculative abstractions - build what the next feature needs.
