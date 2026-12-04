@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
@@ -40,7 +41,9 @@ def _request(
     token = _token()
     if token:
         req.add_header("Authorization", f"Bearer {token}")
-    instance_id = os.environ.get("HYDRA_INSTANCE_ID", "").strip()
+    # Sandboxed and unattended runs rarely inherit the shell's label; the hostname beats
+    # the server's catch-all "unknown".
+    instance_id = os.environ.get("HYDRA_INSTANCE_ID", "").strip() or socket.gethostname()
     if instance_id:
         req.add_header("X-Instance-Id", instance_id)
     for name, value in (headers or {}).items():
