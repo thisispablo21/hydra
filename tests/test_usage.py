@@ -729,54 +729,54 @@ async def test_days_sort_newest_first(client):
 async def test_fast_mode_prices_at_double_and_splits_the_group(client):
     await _post(client, "s1", [
         _msg("m1", model="gpt-6-astra", service_tier="default",
-             input_tokens=1_000_000, output_tokens=0,
+             input_tokens=200_000, output_tokens=0,
              cache_read_tokens=0, cache_write_1h_tokens=0),
         _msg("m2", model="gpt-6-astra", service_tier="priority",
-             input_tokens=1_000_000, output_tokens=0,
+             input_tokens=200_000, output_tokens=0,
              cache_read_tokens=0, cache_write_1h_tokens=0),
     ])
 
     body = (await client.get("/api/usage/summary?group_by=model")).json()
     row = next(r for r in body["rows"] if r["key"] == "gpt-6-astra")
 
-    # $10 at base + $20 at fast mode. Summing the counters first would have
-    # priced all 2M tokens at one rate and lost the difference.
-    assert row["cost_usd"] == pytest.approx(30.0)
+    # $2 at base + $4 at fast mode (each prompt under 272k). Summing the counters
+    # first would have priced all 400k tokens at one rate and lost the difference.
+    assert row["cost_usd"] == pytest.approx(6.0)
 
 
 async def test_a_later_sweep_backfills_a_tier_it_did_not_know_before(client):
     await _post(client, "s1", [
-        _msg("m1", model="gpt-6-astra", input_tokens=1_000_000, output_tokens=0,
+        _msg("m1", model="gpt-6-astra", input_tokens=100_000, output_tokens=0,
              cache_read_tokens=0, cache_write_1h_tokens=0),
     ])
     before = (await client.get("/api/usage/summary")).json()["totals"]["cost_usd"]
 
     res = await _post(client, "s1", [
         _msg("m1", model="gpt-6-astra", service_tier="priority",
-             input_tokens=1_000_000, output_tokens=0,
+             input_tokens=100_000, output_tokens=0,
              cache_read_tokens=0, cache_write_1h_tokens=0),
     ])
     after = (await client.get("/api/usage/summary")).json()["totals"]["cost_usd"]
 
     assert res.json()["inserted"] == 0
-    assert before == pytest.approx(10.0)
-    assert after == pytest.approx(20.0)
+    assert before == pytest.approx(1.0)
+    assert after == pytest.approx(2.0)
 
 
 async def test_backfill_never_revises_a_tier_already_recorded(client):
     await _post(client, "s1", [
         _msg("m1", model="gpt-6-astra", service_tier="priority",
-             input_tokens=1_000_000, output_tokens=0,
+             input_tokens=100_000, output_tokens=0,
              cache_read_tokens=0, cache_write_1h_tokens=0),
     ])
     await _post(client, "s1", [
         _msg("m1", model="gpt-6-astra", service_tier="default",
-             input_tokens=1_000_000, output_tokens=0,
+             input_tokens=100_000, output_tokens=0,
              cache_read_tokens=0, cache_write_1h_tokens=0),
     ])
 
     body = (await client.get("/api/usage/summary")).json()
-    assert body["totals"]["cost_usd"] == pytest.approx(20.0)
+    assert body["totals"]["cost_usd"] == pytest.approx(2.0)
 
 
 async def test_backfill_leaves_token_counts_untouched(client):
@@ -793,3 +793,30 @@ async def test_backfill_leaves_token_counts_untouched(client):
     body = (await client.get("/api/usage/summary")).json()
     assert body["totals"]["input_tokens"] == 1_000_000
     assert body["totals"]["output_tokens"] == 0
+
+
+async def test_long_prompt_surcharge_applies_per_request_not_per_group(client):
+    """Two 200k-prompt rows sum past 272k, but neither request crossed it."""
+    await _post(client, "s1", [
+        _msg("c:1", harness="codex-cli", model="gpt-6.2-sol", input_tokens=200_000,
+             output_tokens=0, cache_read_tokens=0, cache_write_1h_tokens=0),
+        _msg("c:2", harness="codex-cli", model="gpt-6.2-sol", input_tokens=200_000,
+             output_tokens=0, cache_read_tokens=0, cache_write_1h_tokens=0),
+        # 100k uncached + 200k cache read = 300k prompt: whole request at 2x.
+        _msg("c:3", harness="codex-cli", model="gpt-6.2-sol", input_tokens=100_000,
+             output_tokens=0, cache_read_tokens=200_000, cache_write_1h_tokens=0),
+    ])
+    body = (await client.get("/api/usage/summary?group_by=model")).json()
+    short = 400_000 * 2.0 / 1e6
+    long = (100_000 * 2.0 + 200_000 * 0.10) * 2 / 1e6
+    assert body["totals"]["cost_usd"] == pytest.approx(short + long)
+    assert body["unpriced_models"] == []
+
+
+async def test_hydrogen_tiered_alias_is_known_unpriced(client):
+    await _post(client, "s1", [_msg(
+        "agy:t:1", harness="antigravity-cli", model="gemini-4-hydrogen-tiered-high"
+    )])
+    body = (await client.get("/api/usage/summary?group_by=model")).json()
+    assert body["unpriced_models"] == []
+    assert body["known_unpriced_models"] == ["gemini-4-hydrogen-tiered-high"]

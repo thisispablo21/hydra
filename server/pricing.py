@@ -21,21 +21,40 @@ from datetime import UTC, date, datetime
 from typing import NamedTuple
 
 
+class LongPrompt(NamedTuple):
+    """Surcharge on a whole request whose prompt exceeds `threshold` tokens.
+
+    The prompt counts uncached input, cache reads and cache writes.
+    `input_mult` scales input and both cache kinds; `output_mult` scales output.
+    """
+
+    threshold: int
+    input_mult: float
+    output_mult: float
+
+
 class Rate(NamedTuple):
     input: float
     output: float
     cache_read_mult: float = 0.1
     fast_mult: float = 2.0
+    long_prompt: LongPrompt | None = None
+
+
+# OpenAI model pages, fetched 2026-12-04: "more than 272K input tokens are priced
+# at 2x input and cache rates and 1.5x output for the full request".
+_GPT_LONG = LongPrompt(272_000, 2.0, 1.5)
+# Anthropic pricing page, fetched 2026-12-04: Haiku 5.5 is $0.10/$0.50 "for prompts
+# up to 100,000 tokens" and $0.50/$2.50 over, counting cache reads and writes.
+_HAIKU_5_5_LONG = LongPrompt(100_000, 5.0, 5.0)
 
 # USD per million tokens.
 # Only rates we can actually cite live here; anything else is deliberately
-# unpriced rather than guessed. Current Claude models serve their 1M context
-# at these standard rates, so the `[1m]` suffix needs no dimension of its own.
-# OpenAI does tier by context - input above 272k bills at 2x input / 1.5x
-# output - so the gpt rows are the short-context column. Measured 2026-09-07:
-# no gpt row in the corpus has ever crossed 272k (astra peak 217,696), and a
-# row that does cross would under-report, not silently zero. The other tier
-# OpenAI charges on, service tier, IS reachable - see TIER_MULT below.
+# unpriced rather than guessed. Claude models other than Haiku 5.5 serve their
+# 1M context at these standard rates, so the `[1m]` suffix needs no dimension of
+# its own. Prompt-length surcharges are per request (`Rate.long_prompt`); the
+# usage summary groups rows by `prompt_over` so summed groups stay priceable.
+# Measured 2026-12-04: 1,307 gpt-6.2-sol rows cross 272k.
 RATES: dict[str, Rate] = {
     "claude-fable-5-2": Rate(8.0, 40.0, 0.025),
     "claude-mythos-5-2": Rate(8.0, 40.0, 0.025),
@@ -53,17 +72,22 @@ RATES: dict[str, Rate] = {
     "claude-sonnet-5": Rate(2.0, 10.0),
     "claude-sonnet-4-6": Rate(3.0, 15.0),
     "claude-sonnet-4-5": Rate(3.0, 15.0),
+    "claude-haiku-5-5": Rate(0.10, 0.50, long_prompt=_HAIKU_5_5_LONG),
     "claude-haiku-4-5": Rate(1.0, 5.0),
-    # claude-haiku-5-5 is deliberately absent: it bills 5x per request whose
-    # prompt exceeds 100k, which summed group rows cannot see.
-    "gpt-6-astra": Rate(10.0, 50.0),
-    "gpt-6.1-sol": Rate(2.0, 10.0, 0.05),
+    # https://developers.openai.com/api/docs/pricing, fetched 2026-12-04. Terra's
+    # standard row is not listed: its Flex row ($0.50/$2.50) is "50% lower than
+    # Standard", and its page gives a $1.25 30m write = 1.25x a $1.00 input.
+    "gpt-6.2-astra": Rate(8.0, 40.0, 0.05, long_prompt=_GPT_LONG),
+    "gpt-6.2-sol": Rate(2.0, 10.0, 0.05, long_prompt=_GPT_LONG),
+    "gpt-6.1-terra": Rate(1.0, 5.0, 0.05, long_prompt=_GPT_LONG),
+    "gpt-6-astra": Rate(10.0, 50.0, long_prompt=_GPT_LONG),
+    "gpt-6.1-sol": Rate(2.0, 10.0, 0.05, long_prompt=_GPT_LONG),
     # Sol alone is promotional - at least through November 21, 2026. Re-verify
     # after; terra and luna are standard rates and carry no end date.
-    "gpt-5.6-sol": Rate(4.0, 20.0),
-    "gpt-5.6-terra": Rate(2.0, 12.0),
-    "gpt-5.6-luna": Rate(0.2, 1.2),
-    "gpt-5.5": Rate(5.0, 30.0, fast_mult=2.5),
+    "gpt-5.6-sol": Rate(4.0, 20.0, long_prompt=_GPT_LONG),
+    "gpt-5.6-terra": Rate(2.0, 12.0, long_prompt=_GPT_LONG),
+    "gpt-5.6-luna": Rate(0.2, 1.2, long_prompt=_GPT_LONG),
+    "gpt-5.5": Rate(5.0, 30.0, fast_mult=2.5, long_prompt=_GPT_LONG),
     # Gemini API Standard paid tier, fetched 2026-11-24; output includes thinking
     # tokens, caching is implicit-only (no storage charge), no context tiering.
     # agy reports it as gemini-4-neon-<effort>; Google does not price by effort.
@@ -100,12 +124,20 @@ DATED_RATES: dict[str, tuple[tuple[str, Rate], ...]] = {
     ),
 }
 
-# Deliberately unpriced aliases. Guardian reviews report codex-auto-review, a
-# hidden routing alias OpenAI never maps to a public model. Tokens still count;
-# the dashboard notes them instead of flagging them as a missing rate.
-KNOWN_UNPRICED = frozenset({"codex-auto-review"})
+# Deliberately unpriced aliases, matched after `normalize_model`. Guardian
+# reviews report codex-auto-review, a hidden routing alias OpenAI never maps to a
+# public model. agy briefly reported gemini-4-hydrogen-tiered-<effort>, which
+# Google's pricing page does not list. Tokens still count; the dashboard notes
+# them instead of flagging them as a missing rate.
+KNOWN_UNPRICED = frozenset({"codex-auto-review", "gemini-4-hydrogen-tiered"})
 
-# Codex rows never carry write buckets, so these stay Anthropic's.
+# Every distinct long-prompt threshold, ascending, for the summary's grouping.
+_ALL_RATES = [*RATES.values(), *(rate for sched in DATED_RATES.values() for _, rate in sched)]
+PROMPT_THRESHOLDS: tuple[int, ...] = tuple(
+    sorted({r.long_prompt.threshold for r in _ALL_RATES if r.long_prompt is not None})
+)
+
+# Anthropic's; OpenAI's 30m write is also 1.25x, and Codex writes land in 5m.
 CACHE_WRITE_5M_MULT = 1.25
 CACHE_WRITE_1H_MULT = 2.0
 
@@ -208,8 +240,12 @@ def cost_components(
     cache_write_5m_tokens: int = 0,
     cache_write_1h_tokens: int = 0,
     web_search_requests: int = 0,
+    prompt_over: int = 0,
 ) -> dict[str, float] | None:
     """Per-component cost for one row or pre-summed group. None if unknown model.
+
+    `prompt_over` is the largest `PROMPT_THRESHOLDS` entry every request in the
+    group exceeds (0 for none); a model's surcharge applies at or above its own.
 
     Split out because "where does the money actually go" is not answerable from
     token counts: cache reads dominate token volume but bill at 0.1x, so the
@@ -223,15 +259,21 @@ def cost_components(
         return None
     if (service_tier or "").strip().lower() in _FAST_TIERS:
         mult = rate.fast_mult
+    in_mult = out_mult = mult
+    long = rate.long_prompt
+    if long is not None and prompt_over >= long.threshold:
+        in_mult, out_mult = mult * long.input_mult, mult * long.output_mult
     return {
-        "input": input_tokens * rate.input * mult / 1_000_000,
-        "output": output_tokens * rate.output * mult / 1_000_000,
-        "cache_read": cache_read_tokens * rate.input * rate.cache_read_mult * mult / 1_000_000,
+        "input": input_tokens * rate.input * in_mult / 1_000_000,
+        "output": output_tokens * rate.output * out_mult / 1_000_000,
+        "cache_read": (
+            cache_read_tokens * rate.input * rate.cache_read_mult * in_mult / 1_000_000
+        ),
         "cache_write_5m": (
-            cache_write_5m_tokens * rate.input * CACHE_WRITE_5M_MULT * mult / 1_000_000
+            cache_write_5m_tokens * rate.input * CACHE_WRITE_5M_MULT * in_mult / 1_000_000
         ),
         "cache_write_1h": (
-            cache_write_1h_tokens * rate.input * CACHE_WRITE_1H_MULT * mult / 1_000_000
+            cache_write_1h_tokens * rate.input * CACHE_WRITE_1H_MULT * in_mult / 1_000_000
         ),
         "web_search": web_search_requests * WEB_SEARCH_USD_PER_1K * mult / 1000,
     }

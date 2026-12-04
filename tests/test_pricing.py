@@ -235,3 +235,76 @@ def test_unknown_tier_is_unpriced_not_assumed_base():
 
 def test_tier_is_case_and_space_insensitive():
     assert pricing.tier_mult(" Priority ") == 2.0
+
+
+@pytest.mark.parametrize(
+    ("model", "inp", "out", "cached"),
+    [
+        ("gpt-6.2-sol", 2.0, 10.0, 0.10),
+        ("gpt-6.2-astra", 8.0, 40.0, 0.40),
+        ("gpt-6.1-terra", 1.0, 5.0, 0.05),
+        ("claude-haiku-5-5", 0.10, 0.50, 0.01),
+    ],
+)
+def test_new_short_prompt_rates(model, inp, out, cached):
+    parts = pricing.cost_components(
+        model, input_tokens=1_000_000, output_tokens=1_000_000, cache_read_tokens=1_000_000
+    )
+
+    assert parts is not None
+    assert parts["input"] == pytest.approx(inp)
+    assert parts["output"] == pytest.approx(out)
+    assert parts["cache_read"] == pytest.approx(cached)
+
+
+def test_gpt_long_prompt_doubles_input_and_cache_and_1_5x_output():
+    base: dict[str, int] = dict(
+        input_tokens=1_000_000,
+        output_tokens=1_000_000,
+        cache_read_tokens=1_000_000,
+        cache_write_5m_tokens=1_000_000,
+    )
+    short = pricing.cost_components(
+        "gpt-6.2-sol", at=None, service_tier=None, prompt_over=100_000, **base
+    )
+    long = pricing.cost_components(
+        "gpt-6.2-sol", at=None, service_tier=None, prompt_over=272_000, **base
+    )
+
+    assert short is not None and long is not None
+    assert long["input"] == pytest.approx(short["input"] * 2)
+    assert long["cache_read"] == pytest.approx(short["cache_read"] * 2)
+    assert long["cache_write_5m"] == pytest.approx(short["cache_write_5m"] * 2)
+    assert long["output"] == pytest.approx(short["output"] * 1.5)
+
+
+def test_haiku_5_5_long_prompt_matches_the_listed_over_100k_column():
+    parts = pricing.cost_components(
+        "claude-haiku-5-5",
+        prompt_over=100_000,
+        input_tokens=1_000_000,
+        output_tokens=1_000_000,
+        cache_read_tokens=1_000_000,
+        cache_write_5m_tokens=1_000_000,
+        cache_write_1h_tokens=1_000_000,
+    )
+
+    assert parts is not None
+    assert parts["input"] == pytest.approx(0.50)
+    assert parts["output"] == pytest.approx(2.50)
+    assert parts["cache_read"] == pytest.approx(0.05)
+    assert parts["cache_write_5m"] == pytest.approx(0.625)
+    assert parts["cache_write_1h"] == pytest.approx(1.0)
+
+
+def test_long_prompt_composes_with_fast_tier():
+    parts = pricing.cost_components(
+        "gpt-6.2-sol", service_tier="fast", prompt_over=272_000, output_tokens=1_000_000
+    )
+
+    assert parts is not None
+    assert parts["output"] == pytest.approx(10.0 * 2 * 1.5)
+
+
+def test_prompt_thresholds_cover_every_surcharge():
+    assert pricing.PROMPT_THRESHOLDS == (100_000, 272_000)
