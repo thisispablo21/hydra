@@ -77,9 +77,11 @@ RATES: dict[str, Rate] = {
     # https://developers.openai.com/api/docs/pricing, fetched 2026-12-04. Terra's
     # standard row is not listed: its Flex row ($0.50/$2.50) is "50% lower than
     # Standard", and its page gives a $1.25 30m write = 1.25x a $1.00 input.
+    # Luna likewise: Flex $0.05/$0.25 at 50% of Standard; its page gives 10% cached input.
     "gpt-6.2-astra": Rate(8.0, 40.0, 0.05, long_prompt=_GPT_LONG),
     "gpt-6.2-sol": Rate(2.0, 10.0, 0.05, long_prompt=_GPT_LONG),
     "gpt-6.1-terra": Rate(1.0, 5.0, 0.05, long_prompt=_GPT_LONG),
+    "gpt-6-luna": Rate(0.10, 0.50, 0.1, long_prompt=_GPT_LONG),
     "gpt-6-astra": Rate(10.0, 50.0, long_prompt=_GPT_LONG),
     "gpt-6.1-sol": Rate(2.0, 10.0, 0.05, long_prompt=_GPT_LONG),
     # Sol alone is promotional - at least through November 21, 2026. Re-verify

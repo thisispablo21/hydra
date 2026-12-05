@@ -243,6 +243,7 @@ def test_tier_is_case_and_space_insensitive():
         ("gpt-6.2-sol", 2.0, 10.0, 0.10),
         ("gpt-6.2-astra", 8.0, 40.0, 0.40),
         ("gpt-6.1-terra", 1.0, 5.0, 0.05),
+        ("gpt-6-luna", 0.10, 0.50, 0.01),
         ("claude-haiku-5-5", 0.10, 0.50, 0.01),
     ],
 )
