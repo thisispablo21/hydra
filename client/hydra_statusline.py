@@ -186,19 +186,63 @@ def _reading(entry: Any, window: str, now: datetime) -> dict[str, float] | None:
     return {"used_percentage": pct, "resets_at": resets}
 
 
+def last_response_at(records: list[dict[str, Any]]) -> float | None:
+    """When this transcript last got an API response: the newest assistant record's
+    timestamp (Unix seconds), or None. Not `stat`, for the reason in `cache_state`;
+    `<synthetic>` records (Claude Code's own, e.g. after a failed request) are no
+    response."""
+    for record in reversed(records):
+        message = record.get("message")
+        if record.get("type") != "assistant" or not isinstance(message, dict):
+            continue
+        if message.get("model") == "<synthetic>":
+            continue
+        started = _parse_ts(record.get("timestamp"))
+        if started is not None:
+            return started.timestamp()
+    return None
+
+
+def observed_at(transcript: str) -> float | None:
+    """When this session's rate_limits last moved: its newest API response, the
+    lead's or a subagent's. The store is process-wide, so a background fan-out
+    moves the reading while the lead transcript stands still (#472)."""
+    times = [last_response_at(tail_records(transcript))]
+    subagents = os.path.join(os.path.splitext(transcript)[0], "subagents")
+    with contextlib.suppress(OSError):
+        files = [e for e in os.scandir(subagents) if e.name.endswith(".jsonl")]
+        if files:
+            newest = max(files, key=lambda e: e.stat().st_mtime)
+            times.append(last_response_at(tail_records(newest.path)))
+    known = [t for t in times if t is not None]
+    return max(known) if known else None
+
+
 def merge_meter(
-    stored: dict[str, Any], payload: dict[str, Any], now: datetime, session_id: str
+    stored: dict[str, Any],
+    payload: dict[str, Any],
+    now: datetime,
+    session_id: str,
+    observed: float | None = None,
 ) -> dict[str, Any]:
     """Fold this session's reading into the stored meter, per window.
 
     Every open session re-renders every `refreshInterval` with its OWN last
     reading, so an idle session would overwrite a fresh value with an old one.
-    Within one window the percentage only rises, so the highest reading of the
-    newest window is also the newest: an older window or a lower percentage in
-    the same window never replaces what is stored.
+    `seen_at` is when a reading was taken (`observed`, the session's newest API
+    response), and in the same window only a reading taken later replaces the
+    stored one, higher or lower: the percentage can fall inside a window (#659:
+    the weekly entry stood at 98% for two days while the account read 41%), and
+    the old highest-wins rule let an idle session's old high reading back in.
+    An earlier window never replaces what is stored. Without `observed` (no
+    transcript, or no real response in its tail) a reading only fills an empty
+    meter or opens a newer window, and carries no `seen_at`, since when it was
+    taken is unknown; any observed reading replaces it. Seconds are whole on both
+    sides, so two sessions answered in the same second do not take turns.
     """
     limits = payload.get("rate_limits")
     limits = limits if isinstance(limits, dict) else {}
+    taken = int(observed) if observed is not None else None
     merged = dict(stored)
     for window in USAGE_WINDOWS:
         new = _reading(limits.get(window), window, now)
@@ -208,14 +252,16 @@ def merge_meter(
         if old is not None:
             if new["resets_at"] < old["resets_at"] - SAME_WINDOW_S:
                 continue  # an earlier window
-            same = new["resets_at"] <= old["resets_at"] + SAME_WINDOW_S
-            if same and new["used_percentage"] <= old["used_percentage"]:
-                continue
-        merged[window] = {
-            **new,
-            "seen_at": int(now.timestamp()),
-            "session_id": session_id,
-        }
+            if new["resets_at"] <= old["resets_at"] + SAME_WINDOW_S:  # the same window
+                seen = _number(stored[window].get("seen_at"))
+                if seen is not None and seen > now.timestamp():
+                    seen = None  # a future or millisecond stamp orders nothing
+                if taken is None or (seen is not None and taken <= seen):
+                    continue
+        entry: dict[str, Any] = {**new, "session_id": session_id}
+        if taken is not None:
+            entry["seen_at"] = taken
+        merged[window] = entry
     return merged
 
 
@@ -229,7 +275,11 @@ def update_meter(payload: dict[str, Any], now: datetime, path: str = USAGE_FILE)
     if not isinstance(stored, dict):
         stored = {}
     session_id = payload.get("session_id")
-    merged = merge_meter(stored, payload, now, session_id if isinstance(session_id, str) else "")
+    transcript = payload.get("transcript_path")
+    observed = observed_at(transcript) if isinstance(transcript, str) and transcript else None
+    merged = merge_meter(
+        stored, payload, now, session_id if isinstance(session_id, str) else "", observed
+    )
     if merged != stored:
         tmp = f"{path}.{os.getpid()}.tmp"
         try:

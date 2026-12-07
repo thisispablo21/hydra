@@ -219,13 +219,20 @@ def test_render_prefers_the_merged_meter_over_the_payload():
     assert "5h 81%" in out
 
 
-def _merge(stored: dict, pct: float, resets: float = RESETS, week: float | None = None):
-    return statusline.merge_meter(stored, _limits(pct, resets, week), NOW, "s-2")
+def _merge(
+    stored: dict,
+    pct: float,
+    resets: float = RESETS,
+    week: float | None = None,
+    observed: float | None = None,
+):
+    return statusline.merge_meter(stored, _limits(pct, resets, week), NOW, "s-2", observed)
 
 
 def test_merge_takes_a_higher_reading_in_the_same_window():
-    stored = _merge({}, 40)
-    merged = _merge(stored, 55, resets=RESETS + 30)  # resets_at jitter stays one window
+    stored = _merge({}, 40, observed=NOW.timestamp() - 60)
+    # resets_at jitter stays one window
+    merged = _merge(stored, 55, resets=RESETS + 30, observed=NOW.timestamp())
     assert merged["five_hour"]["used_percentage"] == 55
     assert merged["five_hour"]["session_id"] == "s-2"
     assert merged["five_hour"]["seen_at"] == int(NOW.timestamp())
@@ -243,13 +250,94 @@ def test_merge_a_new_window_replaces_even_when_lower():
     assert merged["five_hour"]["used_percentage"] == 3
 
 
+LATER = NOW + timedelta(minutes=5)
+
+
+def _seen(minutes: float) -> float:
+    return (NOW + timedelta(minutes=minutes)).timestamp()
+
+
+def test_merge_a_lower_reading_taken_later_replaces_it():
+    """#659: the weekly entry stood at 98% for two days while the account read 41%."""
+    stored = statusline.merge_meter({}, _limits(60, week=98), NOW, "s-1", _seen(0))
+    merged = statusline.merge_meter(stored, _limits(60, week=41), LATER, "s-3", _seen(4))
+    assert merged["seven_day"]["used_percentage"] == 41
+    assert merged["seven_day"]["seen_at"] == int(_seen(4))  # when taken, not when written
+    assert merged["five_hour"]["seen_at"] == int(_seen(4))  # equal: re-confirmed
+
+
+def test_merge_an_idle_sessions_older_reading_loses_higher_or_lower():
+    """Review of #659: an open idle session holding the old 98% must not take the
+    entry back from the fresh 41% at its next render."""
+    stored = statusline.merge_meter({}, _limits(41), LATER, "s-1", _seen(4))
+    for pct in (98, 35, 41):
+        assert statusline.merge_meter(stored, _limits(pct), LATER, "s-2", _seen(-60)) == stored
+
+
+def test_merge_without_an_observation_never_replaces_the_same_window():
+    """Review of #659: an unobserved high reading stamped now would lock out every
+    real one until a later response; it only fills an empty meter, unstamped."""
+    stored = statusline.merge_meter({}, _limits(60), NOW, "s-1", _seen(0))
+    for pct in (35, 98):
+        assert statusline.merge_meter(stored, _limits(pct), LATER, "s-2") == stored
+    unstamped = _merge({}, 98)
+    assert "seen_at" not in unstamped["five_hour"]
+    assert _merge(unstamped, 41, observed=_seen(0))["five_hour"]["used_percentage"] == 41
+
+
+def test_merge_two_sessions_answered_in_the_same_second_do_not_take_turns():
+    stored = statusline.merge_meter({}, _limits(50), LATER, "s-1", _seen(0) + 0.3)
+    assert statusline.merge_meter(stored, _limits(49), LATER, "s-2", _seen(0) + 0.8) == stored
+
+
+@pytest.mark.parametrize("seen", [None, "x", _seen(10) * 1000, _seen(60)])
+def test_merge_a_missing_or_future_seen_at_orders_nothing(seen):
+    stored = {"five_hour": {"used_percentage": 98, "resets_at": RESETS, "seen_at": seen}}
+    merged = statusline.merge_meter(stored, _limits(41), LATER, "s-2", _seen(4))
+    assert merged["five_hour"]["used_percentage"] == 41
+
+
+def _record(minutes: float, model: str = "claude-opus-5-5", kind: str = "assistant") -> str:
+    stamp = (NOW + timedelta(minutes=minutes)).isoformat().replace("+00:00", "Z")
+    return json.dumps({"type": kind, "timestamp": stamp, "message": {"model": model}}) + "\n"
+
+
+def test_last_response_at_skips_synthetic_and_non_assistant_records():
+    lines = _record(1) + _record(2, kind="user") + _record(3, model="<synthetic>")
+    records = [json.loads(line) for line in lines.splitlines()] + [{"type": "ai-title"}]
+    assert statusline.last_response_at(records) == _seen(1)
+    assert statusline.last_response_at([{"type": "user", "timestamp": "x"}]) is None
+
+
+def test_observed_at_takes_the_newest_of_lead_and_subagents(tmp_path):
+    lead = tmp_path / "s-1.jsonl"
+    lead.write_text(_record(1), encoding="utf-8")
+    assert statusline.observed_at(str(lead)) == _seen(1)
+    agents = tmp_path / "s-1" / "subagents"
+    agents.mkdir(parents=True)
+    (agents / "agent-a.jsonl").write_text(_record(3), encoding="utf-8")
+    (agents / "agent-a.meta.json").write_text("{}", encoding="utf-8")
+    assert statusline.observed_at(str(lead)) == _seen(3)
+    assert statusline.observed_at(str(tmp_path / "missing.jsonl")) is None
+
+
+def test_update_meter_takes_a_lower_reading_from_a_fresh_transcript(tmp_path):
+    path = tmp_path / "hydra-usage.json"
+    statusline.update_meter(_limits(50, week=98), NOW, str(path))
+    transcript = tmp_path / "t.jsonl"
+    transcript.write_text(_record(1), encoding="utf-8")
+    payload = {**_limits(50, week=41), "transcript_path": str(transcript)}
+    statusline.update_meter(payload, NOW + timedelta(minutes=2), str(path))
+    assert json.loads(path.read_text(encoding="utf-8"))["seven_day"]["used_percentage"] == 41
+
+
 def test_merge_windows_are_independent_and_absent_ones_untouched():
-    stored = _merge({}, 50, week=20)
+    stored = _merge({}, 50, week=20, observed=NOW.timestamp() - 60)
     merged = statusline.merge_meter(stored, {"rate_limits": {}}, NOW, "s-3")
     assert merged == stored
-    merged = _merge(stored, 50, week=21)
+    merged = _merge(stored, 50, week=21, observed=NOW.timestamp())
     assert merged["seven_day"]["used_percentage"] == 21
-    assert merged["five_hour"] == stored["five_hour"]
+    assert merged["five_hour"]["used_percentage"] == 50  # re-confirmed, same value
 
 
 def test_update_meter_writes_and_survives_a_corrupt_file(tmp_path):
