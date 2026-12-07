@@ -22,11 +22,15 @@ HYDRA_REPO_PATH="$(dirname "$SCRIPT_DIR")"
 # Install/refresh the hydra CLI into the SAME interpreter the hooks use:
 # `python -m pip`, not bare `pip` (which may belong to a different Python, or be
 # absent while `pip3` exists). Keep it in an `if` so a pip failure can't make
-# `set -e` abort the whole script silently, and let pip's error surface.
-if python -m pip install -e "$SCRIPT_DIR" --quiet \
+# `set -e` abort the whole script silently, and let pip's error surface. The first
+# try's error is held back: on externally-managed Python (PEP 668) it always fails
+# and the fallback installs, so printing it read as a failure (Sisyphus #626). It
+# is printed when the fallback fails too, which a venv's refused --user always does.
+if first_error=$(python -m pip install -e "$SCRIPT_DIR" --quiet 2>&1) \
    || python -m pip install --user --break-system-packages -e "$SCRIPT_DIR" --quiet; then
     echo "  Installed: hydra CLI"
 else
+    echo "$first_error" >&2
     echo "  WARNING: pip install failed (also tried --user --break-system-packages) - see output above." >&2
 fi
 
