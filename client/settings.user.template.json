@@ -19,6 +19,9 @@
   "cleanupPeriodDays": 999,
   "remoteControlAtStartup": true,
   "idleCompaction": false,
+  "worktree": {
+    "baseRef": "head"
+  },
   "statusLine": {
     "type": "command",
     "command": "~/.claude/hydra_statusline.sh",
