@@ -62,12 +62,15 @@ RATES: dict[str, Rate] = {
     "claude-mythos-5-1": Rate(10.0, 50.0, 0.025),
     "claude-fable-5": Rate(10.0, 50.0),
     "claude-mythos-5": Rate(10.0, 50.0),
+    # Opus 5.6 and Sonnet 5.6: Anthropic pricing page, fetched 2026-12-27.
+    "claude-opus-5-6": Rate(4.0, 20.0, 0.05),
     "claude-opus-5-5": Rate(4.0, 20.0, 0.05),
     "claude-opus-5": Rate(5.0, 25.0),
     "claude-opus-4-8": Rate(5.0, 25.0),
     "claude-opus-4-7": Rate(5.0, 25.0),
     "claude-opus-4-6": Rate(5.0, 25.0),
     "claude-opus-4-5": Rate(5.0, 25.0),
+    "claude-sonnet-5-6": Rate(2.0, 10.0, 0.05),
     "claude-sonnet-5-5": Rate(2.0, 10.0, 0.05),
     "claude-sonnet-5": Rate(2.0, 10.0),
     "claude-sonnet-4-6": Rate(3.0, 15.0),
@@ -78,15 +81,15 @@ RATES: dict[str, Rate] = {
     # standard row is not listed: its Flex row ($0.50/$2.50) is "50% lower than
     # Standard", and its page gives a $1.25 30m write = 1.25x a $1.00 input.
     # Luna likewise: Flex $0.05/$0.25 at 50% of Standard; its page gives 10% cached input.
+    # 6.3-astra: same page, fetched 2026-12-27.
+    "gpt-6.3-astra": Rate(8.0, 40.0, 0.05, long_prompt=_GPT_LONG),
     "gpt-6.2-astra": Rate(8.0, 40.0, 0.05, long_prompt=_GPT_LONG),
     "gpt-6.2-sol": Rate(2.0, 10.0, 0.05, long_prompt=_GPT_LONG),
     "gpt-6.1-terra": Rate(1.0, 5.0, 0.05, long_prompt=_GPT_LONG),
     "gpt-6-luna": Rate(0.10, 0.50, 0.1, long_prompt=_GPT_LONG),
     "gpt-6-astra": Rate(10.0, 50.0, long_prompt=_GPT_LONG),
     "gpt-6.1-sol": Rate(2.0, 10.0, 0.05, long_prompt=_GPT_LONG),
-    # Sol alone is promotional - at least through November 21, 2026. Re-verify
-    # after; terra and luna are standard rates and carry no end date.
-    "gpt-5.6-sol": Rate(4.0, 20.0, long_prompt=_GPT_LONG),
+    # gpt-5.6-sol's promotion ended, so it lives in DATED_RATES below.
     "gpt-5.6-terra": Rate(2.0, 12.0, long_prompt=_GPT_LONG),
     "gpt-5.6-luna": Rate(0.2, 1.2, long_prompt=_GPT_LONG),
     "gpt-5.5": Rate(5.0, 30.0, fast_mult=2.5, long_prompt=_GPT_LONG),
@@ -111,6 +114,9 @@ RATES: dict[str, Rate] = {
 # 31, 2026" / "$1.50 starting January 1, 2027" (output $3.75/$7.50, cache
 # $0.075/$0.15). 3.8-flash cache storage ($0.50 then $1.00 per 1M tokens per
 # hour) stays unpriced: rows carry no storage duration.
+# gpt-5.6-sol: OpenAI's page, fetched 2026-12-27, lists $5/$30 with no switch day.
+# The day is second-hand: a forum post quotes OpenAI's email as normal pricing
+# "starting November 30"; an article quotes the page as promo "until November 30".
 DATED_RATES: dict[str, tuple[tuple[str, Rate], ...]] = {
     "gemini-4-carbon": (
         ("", Rate(2.0, 10.0, 0.05)),
@@ -123,6 +129,10 @@ DATED_RATES: dict[str, tuple[tuple[str, Rate], ...]] = {
     "gemini-3.8-flash": (
         ("", Rate(0.75, 3.75)),
         ("2027-01-01", Rate(1.5, 7.5)),
+    ),
+    "gpt-5.6-sol": (
+        ("", Rate(4.0, 20.0, long_prompt=_GPT_LONG)),
+        ("2026-11-30", Rate(5.0, 30.0, long_prompt=_GPT_LONG)),
     ),
 }
 

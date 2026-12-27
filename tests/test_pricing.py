@@ -87,11 +87,24 @@ def test_gpt_6_1_sol_rates_and_fast_tier():
     assert (fast["input"], fast["cache_read"], fast["output"]) == pytest.approx((4.0, 0.2, 20.0))
 
 
-def test_sol_cache_reads_use_standard_multiplier():
-    parts = pricing.cost_components("gpt-5.6-sol", cache_read_tokens=1_000_000)
+@pytest.mark.parametrize(
+    ("at", "expected"),
+    [
+        ("2026-11-29T23:59:59Z", (4.0, 0.4, 20.0)),
+        ("2026-11-30T00:00:00Z", (5.0, 0.5, 30.0)),
+    ],
+)
+def test_gpt_5_6_sol_promo_ends_november_30(at, expected):
+    parts = pricing.cost_components(
+        "gpt-5.6-sol",
+        at=at,
+        input_tokens=1_000_000,
+        output_tokens=1_000_000,
+        cache_read_tokens=1_000_000,
+    )
 
     assert parts is not None
-    assert parts["cache_read"] == pytest.approx(0.4)
+    assert (parts["input"], parts["cache_read"], parts["output"]) == pytest.approx(expected)
 
 
 def test_unknown_model_stays_unpriced():
@@ -242,6 +255,9 @@ def test_tier_is_case_and_space_insensitive():
     [
         ("gpt-6.2-sol", 2.0, 10.0, 0.10),
         ("gpt-6.2-astra", 8.0, 40.0, 0.40),
+        ("gpt-6.3-astra", 8.0, 40.0, 0.40),
+        ("claude-opus-5-6", 4.0, 20.0, 0.20),
+        ("claude-sonnet-5-6", 2.0, 10.0, 0.10),
         ("gpt-6.1-terra", 1.0, 5.0, 0.05),
         ("gpt-6-luna", 0.10, 0.50, 0.01),
         ("claude-haiku-5-5", 0.10, 0.50, 0.01),
