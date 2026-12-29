@@ -33,31 +33,35 @@ Hydra is one server that solves both. A server-owned memory store, instructions 
 
 Two loops run continuously:
 
-**Context loop** - `python -m hydra_cli sync` pulls each project's server memories into its local mirror (`~/.claude/projects/<dir>/memory/`). A SessionStart hook runs `python -m hydra_cli sync --pull`. The server is the only edit source; use the dashboard or `hydra memory ...`, never local mirror edits. Scope and routing are independent: globals and the current project are mirrored in full, while the generated `MEMORY.md` links to activity indexes and the full catalog and lists unclassified globals plus current-project memories for startup. Opening an index reads descriptions and links, not every body. Unregistered cwds auto-register via the server (with a stoplist for `~`, `~/Downloads`, `/tmp`, etc.) and surface in the dashboard's **Pending review** section for confirmation or deletion. The same SessionStart pass pulls server-distributed slash commands into `~/.claude/commands/` and policy hooks into `~/.claude/hooks/`, so a command or hook published once reaches every machine.
+**Context loop** - `python -m hydra_cli sync` pulls each project's server memories into its local mirror (`~/.claude/projects/<dir>/memory/`). A SessionStart hook runs `python -m hydra_cli sync --pull`. The server is the only edit source; use the dashboard or `hydra memory ...`, never local mirror edits. Scope and routing are independent: globals and the current project are mirrored in full, while the generated `MEMORY.md` links to activity indexes and the full catalog and lists unclassified globals plus current-project memories for startup. Opening an index reads descriptions and links, not every body. Unregistered cwds auto-register via the server (with a stoplist for `~`, `~/Downloads`, `/tmp`, etc.) and surface in the dashboard's **Pending review** section for confirmation or deletion. The same SessionStart pass pulls server-distributed slash commands into `~/.claude/commands/` and policy hooks into `~/.claude/hooks/`, so a command or hook published once reaches every machine. agy's SessionStart pulls memories, skills and policy hooks; slash commands are Claude Code only.
 
 **Observation loop** - every Claude Code tool call fires a hook (`python -m hydra_cli event`) that POSTs to `/api/hooks/event`. The server tracks session state transitions (active / idle / waiting_input / ended) and broadcasts them over Server-Sent Events to any open dashboard.
 
-**Accounting loop** - a Claude Code Stop hook runs `python -m hydra_cli usage report`, which parses the session's transcript and its subagents' and posts per-message token counts to `/api/usage/messages`. Codex Stop and SessionEnd hooks run `python -m hydra_cli usage sweep`, which incrementally scans all local rollout files. Rows are content-keyed, so retries, sweeps and `python -m hydra_cli usage backfill` are idempotent; `/usage` prices both subscriptions at notional API-equivalent rates. `python -m hydra_cli usage reconcile codex` dry-runs a full Codex reparse against stored rows; add `--apply` to repair rows owned by the current instance without touching sweep offsets.
+**Accounting loop** - a Claude Code Stop hook runs `python -m hydra_cli usage report`, which parses the session's transcript and its subagents' and posts per-message token counts to `/api/usage/messages`. Codex Stop and SessionEnd hooks run `python -m hydra_cli usage sweep`, which incrementally scans all local rollout files. The agy Stop hook sweeps its conversation's transcripts under `~/.gemini/antigravity-cli/brain/`, plus any other conversation idle for 10 minutes, since agy can exit without running Stop; `python -m hydra_cli usage sweep --harness antigravity-cli` imports agy history by hand (`usage backfill` reads Claude Code transcripts only). Rows are content-keyed, so retries, sweeps and backfills are idempotent; `/usage` prices every harness at notional API-equivalent rates. `python -m hydra_cli usage reconcile codex` dry-runs a full Codex reparse against stored rows; add `--apply` to repair rows owned by the current instance without touching sweep offsets.
 
 Same bearer token, same server, but the two loops don't depend on each other.
 
 ## Multi-harness
 
-One server, two harnesses. Hydra serves Claude Code and OpenAI Codex CLI from the same store, over the same bearer token and the same hook wire shape. Both pull the same memories, the same instructions document and the same skills when a session starts, and both record who wrote a memory.
+One server, three harnesses. Hydra serves Claude Code, OpenAI Codex CLI and Antigravity CLI (agy) from the same store, over the same bearer token. All three pull the same memories, the same instructions document and the same skills when a session starts, and all record who wrote a memory.
 
-Shared across both:
+Shared across all three:
 
-- **Memories** - one mirror, `~/.claude/projects/<dir>/memory/`, pulled by `python -m hydra_cli sync`. Codex reaches it through its own SessionStart hook.
-- **The instructions document** - one server-side body, rendered per harness and written to `~/.claude/CLAUDE.md` for Claude Code and `~/.codex/AGENTS.md` for Codex CLI.
-- **Skills** - rendered per harness into `~/.claude/skills/<name>/SKILL.md`, or `~/.agents/skills/<name>/SKILL.md` plus a generated `agents/openai.yaml` for Codex.
-- **The memory guard** - `python -m hydra_cli guard`, wired at `PreToolUse` on both.
-- **Authorship** - memories record the harness, session id and model of their last writer. Topics-only updates preserve existing authorship.
+- **Memories** - one mirror, `~/.claude/projects/<dir>/memory/`, pulled by `python -m hydra_cli sync`. Codex and agy reach it through their own SessionStart hooks.
+- **The instructions document** - one server-side body, rendered per harness and written to `~/.claude/CLAUDE.md` for Claude Code, `~/.codex/AGENTS.md` for Codex CLI and `~/.gemini/GEMINI.md` for agy.
+- **Skills** - rendered per harness into `~/.claude/skills/<name>/SKILL.md`, or `~/.agents/skills/<name>/SKILL.md` plus a generated `agents/openai.yaml` for Codex, or `~/.gemini/config/skills/<name>/SKILL.md` for agy.
+- **The memory guard** - `python -m hydra_cli guard`, wired at `PreToolUse` on all three.
+- **Authorship** - memories record the harness, session id and model of their last writer. agy exposes no conversation id to its shell, so agy writes record the harness, an empty session id, and the model only when the caller passes one. Topics-only updates preserve existing authorship.
 
 The per-harness text is one common markdown body carrying `{{slot}}` markers plus a slot map per harness. The server substitutes in a single pass at render time, and a publish is refused when a harness variant leaves a marker unfilled; a harness with no variant of its own gets the common body byte-identical. No harness convention lives on the server - `implicit_invocation` travels as data and the client applies it.
 
 ### Codex CLI
 
-`bash client/setup.sh` sets up both harnesses: `setup_claude.sh` first, then `setup_codex.sh`, which exits silently when `codex` is not on `PATH`. It wires four hooks into `~/.codex/hooks.json`: `SessionStart` runs `python -m hydra_cli codex-session-start`, `PreToolUse` runs `python -m hydra_cli guard`, and `Stop` and `SessionEnd` run `python -m hydra_cli usage sweep`. Codex does not run a new or changed hook until you trust it once - open Codex after setup and run `/hooks`. Trust is a per-entry hash in `~/.codex/config.toml` that `setup.sh` cannot pre-fill, and an untrusted hook is skipped without an error; `codex exec` prints `hook: <Event>` for each hook that fires, which is the quickest check. Deploy and restart the server before running the new `setup.sh` on any machine: the sweep sends nothing to a server that lacks the `harness` column (its `group_by=harness` probe returns 422), because that server would file Codex rows as `claude-code` for good.
+`bash client/setup.sh` sets up every harness: `setup_claude.sh` first, then `setup_codex.sh`, which exits silently when `codex` is not on `PATH`. It wires four hooks into `~/.codex/hooks.json`: `SessionStart` runs `python -m hydra_cli codex-session-start`, `PreToolUse` runs `python -m hydra_cli guard`, and `Stop` and `SessionEnd` run `python -m hydra_cli usage sweep`. Codex does not run a new or changed hook until you trust it once - open Codex after setup and run `/hooks`. Trust is a per-entry hash in `~/.codex/config.toml` that `setup.sh` cannot pre-fill, and an untrusted hook is skipped without an error; `codex exec` prints `hook: <Event>` for each hook that fires, which is the quickest check. Deploy and restart the server before running the new `setup.sh` on any machine: the sweep sends nothing to a server that lacks the `harness` column (its `group_by=harness` probe returns 422), because that server would file Codex rows as `claude-code` for good.
+
+### Antigravity CLI (agy)
+
+`setup.sh` then runs `setup_agy.sh`, which exits silently when `agy` is not on `PATH`. It adds a `hydra` entry to `~/.gemini/config/hooks.json`, replacing only the exact commands Hydra writes and keeping every other handler, including your own that call `hydra_cli`: `SessionStart` runs `python -m hydra_cli agy-session-start`, `PreToolUse` runs the memory guard, and `Stop` runs `python -m hydra_cli agy-stop`. agy denies a tool call when a `PreToolUse` hook exits non-zero or prints `{}`, so every Hydra `PreToolUse` command answers `{"decision":"ask"}` when its interpreter is missing, which hands the call back to agy's own permission rules.
 
 ### Memory writes
 
@@ -85,6 +89,10 @@ Instructions publications retain append-only revisions of the exact common body 
 
 Public skill sources live in `client/skills/<name>/`: `common.md` holds the frontmatter (`name`, `description`) and the body; an optional `<harness>.json` supplies that harness's slot values; an optional `skill.json` carries metadata (`enabled`, `implicit_invocation`, `instances`). A directory named `instructions` publishes the instructions document rather than a skill. `scripts/publish_skills.sh [SOURCE_DIR]` seeds the store, defaulting to `client/skills/`. `debug-hydra` is the shipped public skill.
 
+### Plugins
+
+`hydra plugins put NAME DIR` publishes a Claude Code plugin directory (symlinks and non-UTF-8 files are refused; `.claude-plugin/types/` and `.git` are skipped). Each machine's SessionStart `hydra plugins pull` installs it under `~/.claude/hydra-plugins/<name>/`, a local `directory` marketplace named `hydra`, and enables it through `~/.claude/settings.plugins.json`; the next new session loads it. Opt a machine out on the server: delete the row, `--disabled` pauses it, `--instances` narrows it. File modes are not stored, so plugin commands must call their interpreter explicitly.
+
 ## Setup
 
 ### Server
@@ -111,7 +119,7 @@ git clone https://github.com/cesarc09/hydra.git ~/projects/hydra
 export HYDRA_URL=https://your-hydra-server       # or http://localhost:8400
 export HYDRA_AUTH_TOKEN=...                      # must match the server
 export HYDRA_INSTANCE_ID="$(hostname)"
-bash ~/projects/hydra/client/setup.sh    # Claude Code, plus Codex CLI if `codex` is on PATH
+bash ~/projects/hydra/client/setup.sh    # Claude Code, plus Codex CLI and agy if on PATH
 ```
 
 `setup.sh` installs `~/.claude/settings.json` with hooks pointing at `$HYDRA_URL` and installs the `hydra` CLI (`pip install -e`). It also scaffolds `~/.claude/settings.user.json` on first run - your personal layer for prefs like `effortLevel`, `attribution`, and `statusLine`. Edit a value to override, or delete a field to fall back to the template default. See [client/README.md](client/README.md) for the full layering model. Put the exports in your shell profile so hooks see them in every session.
@@ -175,13 +183,15 @@ python -m hydra_cli config history
 python -m hydra_cli commands pull | put NAME FILE | get NAME | list | delete NAME
                       # Slash commands. `pull` is the SessionStart hook; the
                       # rest manage what the server distributes.
-python -m hydra_cli skills pull --harness claude-code|codex-cli [--adopt]
+python -m hydra_cli skills pull --harness claude-code|codex-cli|antigravity-cli [--adopt]
                       # Install the rendered instructions and skills for one
                       # harness. --adopt takes ownership of a pre-existing,
                       # non-identical target.
 python -m hydra_cli codex-setup | codex-session-start | guard
                       # Codex hook wiring, its SessionStart entry, and the
-                      # PreToolUse memory guard (both harnesses).
+                      # PreToolUse memory guard (every harness).
+python -m hydra_cli agy-setup | agy-session-start | agy-stop
+                      # agy hook wiring and its SessionStart and Stop entries.
 python -m hydra_cli hooks pull | get NAME | list | delete NAME
 python -m hydra_cli hooks put NAME FILE --event EVENT [--matcher M]
                       [--runtime python|bash] [--timeout N] [--instances a,b]
@@ -189,6 +199,10 @@ python -m hydra_cli hooks put NAME FILE --event EVENT [--matcher M]
                       # Policy hooks. Each row carries the script AND its
                       # settings.json wiring; `pull` installs both and is run
                       # by setup.sh just before the settings render.
+python -m hydra_cli plugins pull [--adopt] | list | delete NAME
+python -m hydra_cli plugins put NAME DIR [--instances a,b] [--disabled]
+                      # Claude Code plugins via the local `hydra` marketplace;
+                      # `pull` runs in setup.sh before the settings render.
 ```
 
 Global auth via `HYDRA_AUTH_TOKEN` and `HYDRA_URL` env vars.

@@ -36,6 +36,7 @@ class FakePull:
         assert path in {
             "/api/config/skills/claude-code",
             "/api/config/skills/codex-cli",
+            "/api/config/skills/antigravity-cli",
         }
         return self.status, json.dumps(self.served)
 
@@ -48,6 +49,7 @@ def pull_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(skills_mod, "claude_dir", lambda: claude)
     monkeypatch.setattr(skills_mod, "codex_home", lambda: codex)
     monkeypatch.setattr(skills_mod, "agents_skills_dir", lambda: agents)
+    monkeypatch.setattr(skills_mod, "gemini_dir", lambda: tmp_path / "gemini")
     monkeypatch.setenv("HYDRA_INSTANCE_ID", "pi")
     fake = FakePull()
     monkeypatch.setattr(skills_mod.api, "get", fake.get)
@@ -248,3 +250,40 @@ def test_non_200_writes_nothing(pull_env):
     fake.served = {"one": row("Body")}
     assert skills_mod.run_pull("claude-code") == 1
     assert not claude.exists()
+
+
+def test_agy_writes_gemini_md_and_invocation_frontmatter(pull_env, tmp_path: Path):
+    fake, claude, _codex, _agents = pull_env
+    fake.served = {
+        "instructions": row("Gemini rules\n", kind="instructions"),
+        "explicit": row("---\nname: Explicit\n---\nBody\n", implicit=False),
+        "implicit": row("---\nname: Implicit\ndisable-model-invocation: true\n---\nBody\n"),
+    }
+    gemini = tmp_path / "gemini"
+    assert skills_mod.run_pull("antigravity-cli") == 0
+    assert (gemini / "GEMINI.md").read_text() == "Gemini rules\n"
+    skills = gemini / "config" / "skills"
+    # agy 1.5.16 parses the same disable-model-invocation key as Claude.
+    assert (skills / "explicit" / "SKILL.md").read_text() == (
+        "---\nname: Explicit\ndisable-model-invocation: true\n---\nBody\n"
+    )
+    assert (skills / "implicit" / "SKILL.md").read_text() == "---\nname: Implicit\n---\nBody\n"
+    assert not (skills / "explicit" / "agents").exists()
+    assert str(gemini / "GEMINI.md") in managed(claude, "antigravity-cli")
+
+    fake.served = {"other": row("ignored", enabled=False)}
+    assert skills_mod.run_pull("antigravity-cli") == 0
+    assert (gemini / "GEMINI.md").exists()
+    assert not (skills / "explicit").exists()
+
+
+def test_agy_state_does_not_cross_prune_codex(pull_env, tmp_path: Path):
+    fake, _claude, _codex, agents = pull_env
+    fake.served = {"codex": row("X")}
+    skills_mod.run_pull("codex-cli")
+    fake.served = {"agy": row("A")}
+    skills_mod.run_pull("antigravity-cli")
+    fake.served = {"agy2": row("B")}
+    skills_mod.run_pull("antigravity-cli")
+    assert (agents / "codex" / "SKILL.md").exists()
+    assert not (tmp_path / "gemini" / "config" / "skills" / "agy").exists()

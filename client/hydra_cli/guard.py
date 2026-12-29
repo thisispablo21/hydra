@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -12,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 _FILE_TOOLS = {"Write", "Edit", "NotebookEdit"}
+_AGY_FILE_TOOLS = {"write_file", "edit_file"}
 _MEMORY_VERBS = {"create", "update", "delete"}
 _SEPARATORS = frozenset("|;&()")
 _ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$", re.DOTALL)
@@ -240,12 +242,36 @@ def _guard_bash(
     return None
 
 
+def _from_agy(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Map agy's camelCase PreToolUse payload onto the Claude/Codex shape."""
+    call = payload.get("toolCall")
+    args = call.get("args") if isinstance(call, dict) else None
+    if not isinstance(call, dict) or not isinstance(args, dict):
+        return None
+    name = call.get("name")
+    cwd = payload.get("cwd")
+    if name == "run_command":
+        workdir = args.get("Cwd")
+        if isinstance(workdir, str) and workdir:
+            cwd = workdir
+        return {
+            "tool_name": "Bash",
+            "tool_input": {"command": args.get("CommandLine")},
+            "cwd": cwd,
+        }
+    if name in _AGY_FILE_TOOLS:
+        return {"tool_name": "Write", "tool_input": {"file_path": args.get("Path")}, "cwd": cwd}
+    return None
+
+
 def run_guard(stdin_text: str, env: Mapping[str, str], *, home: Path) -> str | None:
     """Return a denial reason for guarded memory writes, otherwise None."""
     try:
         payload = json.loads(stdin_text)
     except (json.JSONDecodeError, TypeError):
         return None
+    if isinstance(payload, dict) and "toolCall" in payload:
+        payload = _from_agy(payload)
     if not isinstance(payload, dict) or "tool_input" not in payload:
         return None
     tool_input = payload["tool_input"]
@@ -283,23 +309,32 @@ def run_guard(stdin_text: str, env: Mapping[str, str], *, home: Path) -> str | N
     return None
 
 
-def main() -> int:
+def _reply(reason: str | None, harness: str | None) -> dict[str, Any] | None:
+    if harness == "antigravity-cli":
+        # agy denies on `{}`; `ask` defers to its own permission policy.
+        if reason is None:
+            return {"decision": "ask"}
+        return {"decision": "deny", "reason": reason}
+    if reason is None:
+        return None
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }
+    }
+
+
+def main(harness: str | None = None) -> int:
     try:
         reason = run_guard(sys.stdin.read(), os.environ, home=Path.home())
-        if reason is not None:
-            print(
-                json.dumps(
-                    {
-                        "hookSpecificOutput": {
-                            "hookEventName": "PreToolUse",
-                            "permissionDecision": "deny",
-                            "permissionDecisionReason": reason,
-                        }
-                    }
-                )
-            )
     except Exception:
-        pass
+        reason = None
+    reply = _reply(reason, harness)
+    if reply is not None:
+        with contextlib.suppress(Exception):
+            print(json.dumps(reply))
     return 0
 
 

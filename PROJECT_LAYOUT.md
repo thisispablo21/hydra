@@ -16,7 +16,8 @@ server/
     sessions.py       - GET sessions/events, SSE stream (require_auth_sse), editor config,
                         POST /sessions/{id}/archive|unarchive + /sessions/archive-ended
     config.py         - GET/PUT /api/config/claude-md + append-only history, topic catalog; CRUD
-                        /api/config/commands (name-validated slash-command blobs)
+                        /api/config/commands (name-validated slash-command blobs), hooks,
+                        and /api/config/plugins (path-validated file trees)
     skills.py         - Publish/delete and per-harness render endpoints for instructions
                         and behavioural skills
     memory.py         - CRUD /api/memory + scoped routing snapshot; flow tripwire; upsert on name
@@ -55,8 +56,12 @@ client/
                               ~/.claude/hooks/<name>.<ext>, render the wiring layer
                               ~/.claude/settings.hooks.json, state-file-scoped prune
     skills.py              - `skills pull`: install rendered instructions and skill packages
-                              for Claude Code or Codex, with per-harness managed-file state
+                              for Claude Code, Codex or agy, with per-harness managed-file state
+    plugins.py             - `plugins pull`: install plugin trees into the local `hydra`
+                              marketplace, render marketplace.json + settings.plugins.json,
+                              deferred prune; client copy of the plugin path validator
     codex.py               - Codex SessionStart adapter and idempotent hooks.json writer
+    agy.py                 - agy SessionStart/Stop adapters and the `hydra` hooks.json key
     paths.py               - path shape + containment + rejection rules; a deliberate
                               duplicate of server/services/slug.py (the client cannot
                               import server.*), kept honest by a shared test corpus
@@ -66,11 +71,15 @@ client/
                               byte offsets in ~/.claude/.hydra-usage/, `usage backfill`
     usage_codex.py         - Codex rollout parser + sweep/reconcile, shared atomic offset
                               state, root-session batching and server capability handshake
-    remote.py              - Stop-hook entry: scans transcript for the bridge record, PUTs URL
+    usage_agy.py           - agy brain transcript parser (one row per PLANNER_RESPONSE step)
+                              + sweep, subagents batched under the root conversation
+    remote.py              - Stop + SessionStart(resume) entry: scans transcript for the bridge
+                              record, PUTs URL
     event.py               - session-event hook entry: POSTs the stdin payload to
                               /api/hooks/event (a command hook: HTTP hooks refuse tailnet IPs)
-    apply_settings.py      - 4-way merge for ~/.claude/settings.json (hydra hooks →
-                              server policy hooks → template defaults → user overrides)
+    apply_settings.py      - 5-way merge for ~/.claude/settings.json (hydra hooks →
+                              server policy hooks → server plugins → template defaults →
+                              user overrides)
   settings.json            - Hydra hooks template (__HYDRA_REPO_PATH__ placeholder; the URL
                               comes from HYDRA_URL at run time since 2026-10-31)
   settings.user.template.json - User-pref defaults (effortLevel, attribution, statusLine, …);
@@ -81,9 +90,10 @@ client/
   hydra_statusline.py      - Status-line renderer: context bar, 250k SPLIT flag, cache countdown
   skills/                  - Repo-authored public skills, seeded into the skills store
     debug-hydra/common.md  - Diagnose Hydra health, anomalies, and fixes via `hydra doctor`
-  setup.sh                 - Shared CLI install gate; dispatches both harness setup scripts
+  setup.sh                 - Shared CLI install gate; dispatches every harness setup script
   setup_claude.sh          - Pulls Claude content, renders settings, installs the status line
   setup_codex.sh           - Wires the Codex SessionStart hook when Codex is installed
+  setup_agy.sh             - Wires agy hooks.json and pulls agy content when agy is installed
 scripts/
   publish_skills.sh     - Entry point for seeding client/skills/ into the skills store
   publish_skills.py     - Stdlib-only skill source validation and publisher; sends the
@@ -121,6 +131,10 @@ tests/
   test_skills_pull.py - Harness-specific skill writes, ownership safety, filters, and prune
   test_config_hooks.py - /api/config/hooks endpoints (CRUD, name + metadata validation,
                         name ordering, auth). Named to avoid test_hooks.py (ingestion)
+  test_config_plugins.py - /api/config/plugins CRUD, path validation corpus, prefix body
+                        limit, `plugins put|list` CLI
+  test_plugins_pull.py - `plugins pull`: install, refusal, adopt, deferred prune, empty-server
+                        safety, filters; runs the same path corpus against the client copy
   test_skills_render.py - Skills marker grammar, one-pass render, and validation
   test_slug_stoplist.py - path shape / containment / rejection corpus, as module-level
                         case lists so the client copy can run the identical cases
@@ -141,6 +155,7 @@ tests/
   test_session_cwd.py - Hook + CLI cwd pinning: CLAUDE_PROJECT_DIR beats a drifted
                         $PWD, fallback retained (parses the shipped hook commands)
   test_codex_session_start.py - Codex hook JSON/context output and hooks.json setup
+  test_agy_session_start.py - agy injectSteps output and `hydra` hooks.json key setup
   test_guard.py       - Cross-harness memory-write guard and fail-open behavior
   test_statusline.py  - Status-line render: bar, 250k SPLIT gate, cache countdown
   test_startup.py     - Fail-closed startup guard
@@ -148,6 +163,7 @@ tests/
                         + harness grouping/filter, per-model pricing, unpriced models
   test_usage_codex.py - Codex cumulative parser, guardian alias kept unpriced, sweep state,
                         reconciliation, batching and redacted rollout corpus canary
+  test_usage_agy.py   - agy step rows, subagent batching, partial lines, Stop-hook sweep
   test_usage_report.py - `usage report`: record→message dedupe, subagent discovery,
                         symlinked workflow dirs, offsets (failure, partial line, truncation)
   test_apply_settings.py - `apply-settings`: layer merge, migrations, user-file scaffold
@@ -168,5 +184,6 @@ schema.sql            - DDL; sessions.archived_at, memories project_slug FK + UN
                         memory_topics + memories.topics (routing),
                         config_commands (server-distributed slash commands),
                         config_hooks (server-distributed policy hooks: script + wiring),
+                        config_plugins (server-distributed plugin file trees),
                         usage_messages (per-API-message token counts, PK message_id, service_tier)
 ```

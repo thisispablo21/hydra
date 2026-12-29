@@ -11,6 +11,9 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from hydra_cli import api
+from hydra_cli.agy import run_session_start as run_agy_session_start
+from hydra_cli.agy import run_setup as run_agy_setup
+from hydra_cli.agy import run_stop as run_agy_stop
 from hydra_cli.apply_settings import cmd_apply_settings
 from hydra_cli.author import author_fields
 from hydra_cli.codex import (
@@ -24,6 +27,8 @@ from hydra_cli.event import cmd_event
 from hydra_cli.guard import main as run_guard_main
 from hydra_cli.hooks import run_pull as run_hooks_pull
 from hydra_cli.memory_routing import validate_snapshot, validate_topics
+from hydra_cli.plugins import path_error as plugin_path_error
+from hydra_cli.plugins import run_pull as run_plugins_pull
 from hydra_cli.prune import cmd_project_prune
 from hydra_cli.remote import cmd_capture_remote_url, scan_bridge_records
 from hydra_cli.skills import HARNESSES
@@ -37,6 +42,7 @@ from hydra_cli.sync import (
 )
 from hydra_cli.usage import cmd_report as _run_usage_report
 from hydra_cli.usage import run_backfill
+from hydra_cli.usage_agy import run_sweep as run_agy_usage_sweep
 from hydra_cli.usage_codex import cmd_reconcile as _run_usage_reconcile
 from hydra_cli.usage_codex import cmd_sweep as _run_usage_sweep
 
@@ -461,8 +467,20 @@ def cmd_codex_setup(args: argparse.Namespace) -> None:
     sys.exit(run_codex_setup())
 
 
+def cmd_agy_session_start(args: argparse.Namespace) -> None:
+    sys.exit(run_agy_session_start())
+
+
+def cmd_agy_setup(args: argparse.Namespace) -> None:
+    sys.exit(run_agy_setup())
+
+
+def cmd_agy_stop(args: argparse.Namespace) -> None:
+    sys.exit(run_agy_stop())
+
+
 def cmd_guard(args: argparse.Namespace) -> None:
-    run_guard_main()
+    run_guard_main(args.harness)
 
 
 def _hook_cli_error(message: str) -> None:
@@ -595,6 +613,82 @@ def cmd_hooks_delete(args: argparse.Namespace) -> None:
         _die(status, body)
 
 
+# --- plugins (server-distributed Claude Code plugins) ---
+
+
+def cmd_plugins_pull(args: argparse.Namespace) -> None:
+    sys.exit(run_plugins_pull(adopt=args.adopt))
+
+
+def _plugin_files(directory: Path) -> dict[str, str]:
+    if not directory.is_dir():
+        _hook_cli_error(f"not a directory: {directory}")
+    files: dict[str, str] = {}
+    for current, dirnames, filenames in os.walk(directory, followlinks=False):
+        here = Path(current)
+        rel_dir = here.relative_to(directory)
+        if rel_dir == Path(".claude-plugin") and "types" in dirnames:
+            dirnames.remove("types")  # engine-generated
+        # Repo metadata (a dir, or a worktree's pointer file), never plugin content.
+        dirnames[:] = [d for d in dirnames if d != ".git"]
+        filenames = [f for f in filenames if f != ".git"]
+        for entry in sorted(dirnames + filenames):
+            path = here / entry
+            if path.is_symlink():
+                _hook_cli_error(f"refusing symlink in plugin: {path}")
+        dirnames.sort()
+        for filename in sorted(filenames):
+            path = here / filename
+            if not path.is_file():
+                _hook_cli_error(f"not a regular file: {path}")
+            try:
+                text = path.read_bytes().decode("utf-8")
+            except UnicodeDecodeError:
+                _hook_cli_error(f"not UTF-8 text: {path}")
+            except OSError as exc:
+                _hook_cli_error(f"cannot read {path}: {exc}")
+            files[path.relative_to(directory).as_posix()] = text
+    if not files:
+        _hook_cli_error(f"plugin directory has no files: {directory}")
+    error = plugin_path_error(files)
+    if error is not None:
+        _hook_cli_error(error)
+    return files
+
+
+def cmd_plugins_put(args: argparse.Namespace) -> None:
+    payload: dict[str, object] = {
+        "files": _plugin_files(Path(args.dir)),
+        "enabled": not args.disabled,
+    }
+    if args.instances:
+        payload["instances"] = [s.strip() for s in args.instances.split(",") if s.strip()]
+    size = len(json.dumps(payload).encode("utf-8"))
+    print(f"plugins put: {args.name} payload {size} bytes", file=sys.stderr)
+    status, body = api.put_json(f"/api/config/plugins/{args.name}", payload)
+    if status != 200:
+        _die(status, body)
+    _print_json(json.loads(body))
+
+
+def cmd_plugins_list(args: argparse.Namespace) -> None:
+    status, body = api.get("/api/config/plugins")
+    if status != 200:
+        _die(status, body)
+    for name, spec in json.loads(body).items():
+        flags = [] if spec.get("enabled", True) else ["disabled"]
+        if spec.get("instances"):
+            flags.append(f"instances={','.join(spec['instances'])}")
+        suffix = f"  [{', '.join(flags)}]" if flags else ""
+        print(f"{name}\t{len(spec.get('files') or {})} files{suffix}")
+
+
+def cmd_plugins_delete(args: argparse.Namespace) -> None:
+    status, body = api.delete(f"/api/config/plugins/{args.name}")
+    if status != 204:
+        _die(status, body)
+
+
 # --- doctor (instance health + stats + anomaly checks) ---
 
 
@@ -633,6 +727,8 @@ def cmd_usage_backfill(args: argparse.Namespace) -> None:
 
 
 def cmd_usage_sweep(args: argparse.Namespace) -> None:
+    if args.harness == "antigravity-cli":
+        sys.exit(run_agy_usage_sweep(args.root, reset=args.reset))
     sys.exit(_run_usage_sweep(args))
 
 
@@ -1019,6 +1115,24 @@ def build_parser() -> argparse.ArgumentParser:
     hdel = hks_sub.add_parser("delete")
     hdel.add_argument("name")
 
+    # --- plugins (server-distributed Claude Code plugins) ---
+    plg = sub.add_parser("plugins", help="server-distributed Claude Code plugins")
+    plg_sub = plg.add_subparsers(dest="command")
+
+    ppull = plg_sub.add_parser("pull", help="install server plugins into ~/.claude/hydra-plugins")
+    ppull.add_argument("--adopt", action="store_true")
+
+    pput = plg_sub.add_parser("put", help="publish a plugin directory")
+    pput.add_argument("name")
+    pput.add_argument("dir")
+    pput.add_argument("--instances", help="comma-separated HYDRA_INSTANCE_IDs; omit for all")
+    pput.add_argument("--disabled", action="store_true", help="store but do not distribute")
+
+    plg_sub.add_parser("list")
+
+    pdel = plg_sub.add_parser("delete")
+    pdel.add_argument("name")
+
     # --- skills (server-distributed instructions and behavioural skills) ---
     sks = sub.add_parser("skills", help="server-distributed skills")
     sks_sub = sks.add_subparsers(dest="command")
@@ -1037,9 +1151,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ubf.add_argument("--root", help="transcript root (default ~/.claude/projects)")
     usw = usage_sub.add_parser(
-        "sweep", help="scan Codex rollouts and send new token usage to Hydra"
+        "sweep", help="scan Codex rollouts or agy transcripts and send new token usage to Hydra"
     )
-    usw.add_argument("--root", help="rollout root (default ~/.codex/sessions)")
+    usw.add_argument(
+        "--harness", choices=["codex-cli", "antigravity-cli"], default="codex-cli"
+    )
+    usw.add_argument(
+        "--root",
+        help="rollout root (default ~/.codex/sessions; agy ~/.gemini/antigravity-cli/brain)",
+    )
     usw.add_argument("--reset", action="store_true", help="re-send every rollout")
     ureconcile = usage_sub.add_parser(
         "reconcile", help="reparse and reconcile historical usage"
@@ -1066,7 +1186,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("codex-session-start", help="Codex SessionStart hook entry")
     sub.add_parser("codex-setup", help="wire the Codex SessionStart hook")
-    sub.add_parser("guard", help="deny memory writes outside a human-gated flow")
+    sub.add_parser("agy-session-start", help="agy SessionStart hook entry")
+    sub.add_parser("agy-setup", help="wire the agy Hydra hooks")
+    sub.add_parser("agy-stop", help="agy Stop hook entry (usage sweep)")
+    guard = sub.add_parser("guard", help="deny memory writes outside a human-gated flow")
+    guard.add_argument("--harness", choices=HARNESSES, help="reply shape (default Claude/Codex)")
 
     # --- doctor (instance health + stats + anomaly checks) ---
     sub.add_parser("doctor", help="diagnose this Hydra instance (health, stats, anomalies)")
@@ -1091,6 +1215,10 @@ def build_parser() -> argparse.ArgumentParser:
     aps.add_argument(
         "--hooks-layer",
         help="generated server-hooks layer (settings.hooks.json); missing = none",
+    )
+    aps.add_argument(
+        "--plugins-layer",
+        help="generated plugins layer (settings.plugins.json); missing = none",
     )
     aps.add_argument("--output", required=True)
     aps.add_argument("--hydra-url", required=True)
@@ -1126,6 +1254,10 @@ DISPATCH = {
     ("hooks", "get"): cmd_hooks_get,
     ("hooks", "list"): cmd_hooks_list,
     ("hooks", "delete"): cmd_hooks_delete,
+    ("plugins", "pull"): cmd_plugins_pull,
+    ("plugins", "put"): cmd_plugins_put,
+    ("plugins", "list"): cmd_plugins_list,
+    ("plugins", "delete"): cmd_plugins_delete,
     ("skills", "pull"): cmd_skills_pull,
     ("usage", "report"): cmd_usage_report,
     ("usage", "backfill"): cmd_usage_backfill,
@@ -1135,6 +1267,9 @@ DISPATCH = {
     ("sync", None): cmd_sync,
     ("codex-session-start", None): cmd_codex_session_start,
     ("codex-setup", None): cmd_codex_setup,
+    ("agy-session-start", None): cmd_agy_session_start,
+    ("agy-setup", None): cmd_agy_setup,
+    ("agy-stop", None): cmd_agy_stop,
     ("guard", None): cmd_guard,
     ("doctor", None): cmd_doctor,
     ("event", None): cmd_event,
@@ -1165,6 +1300,9 @@ def main() -> None:
         "apply-settings",
         "codex-session-start",
         "codex-setup",
+        "agy-session-start",
+        "agy-setup",
+        "agy-stop",
         "guard",
     }
     if args.group not in leaf_groups and not command:

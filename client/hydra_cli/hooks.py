@@ -1,4 +1,4 @@
-"""Pull server-distributed policy hooks into Claude Code or Codex."""
+"""Pull server-distributed policy hooks into Claude Code, Codex or agy."""
 
 from __future__ import annotations
 
@@ -12,12 +12,22 @@ from pathlib import Path
 from typing import Any
 
 from hydra_cli import api
-from hydra_cli.skills import HARNESSES, codex_home
+from hydra_cli.skills import HARNESSES, codex_home, gemini_dir
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 _FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*\.(?:py|sh)$")
 _STATE_FILENAME = ".hydra-hooks.json"
 _DISABLE_ENV = "HYDRA_POLICY_HOOKS_DISABLE"
+# agy hooks.json is keyed by hook name; each policy hook owns one key.
+_AGY_KEY_PREFIX = "hydra-policy-"
+# agy's tool events take {matcher, hooks} groups; every other event is flat.
+_AGY_GROUPED_EVENTS = frozenset({"PreToolUse", "PostToolUse"})
+# agy denies a PreToolUse on any non-zero exit, so a missing interpreter (127)
+# would block every matched call. Only 127 is mapped to ask: a script's own
+# exit 2 is a deliberate block and keeps its status.
+_AGY_RUNTIME_FALLBACK = (
+    '; rc=$?; [ $rc -ne 127 ] || { echo {\\"decision\\":\\"ask\\"}; rc=0; }; exit $rc'
+)
 
 _RUNTIMES: dict[str, tuple[str, str]] = {
     "python": (".py", "python"),
@@ -30,6 +40,8 @@ def hooks_dir(harness: str = "claude-code") -> Path:
         return Path.home() / ".claude" / "hooks"
     if harness == "codex-cli":
         return codex_home() / "hooks"
+    if harness == "antigravity-cli":
+        return gemini_dir() / "config" / "hooks"
     raise ValueError(f"unsupported harness: {harness}")
 
 
@@ -157,11 +169,12 @@ def _command_path(filename: str) -> str:
 def _entry(
     harness: str, filename: str, interpreter: str, timeout: int
 ) -> dict[str, Any]:
-    path = (
-        f"$HOME/.claude/hooks/{filename}"
-        if harness == "claude-code"
-        else _command_path(filename)
-    )
+    if harness == "claude-code":
+        path = f"$HOME/.claude/hooks/{filename}"
+    elif harness == "antigravity-cli":
+        path = f"$HOME/.gemini/config/hooks/{filename}"
+    else:
+        path = _command_path(filename)
     return {
         "type": "command",
         "command": f'{interpreter} "{path}"',
@@ -175,6 +188,42 @@ def _group(spec: dict[str, Any], entry: dict[str, Any]) -> dict[str, Any]:
     if isinstance(matcher, str) and matcher:
         group["matcher"] = matcher
     return group
+
+
+def _agy_key(filename: str) -> str:
+    return _AGY_KEY_PREFIX + filename.rsplit(".", 1)[0]
+
+
+def _agy_spec(event: str, spec: dict[str, Any], entry: dict[str, Any]) -> dict[str, Any]:
+    if event == "PreToolUse":
+        entry = {**entry, "command": entry["command"] + _AGY_RUNTIME_FALLBACK}
+    if event in _AGY_GROUPED_EVENTS:
+        matcher = spec.get("matcher")
+        group = {"matcher": matcher if isinstance(matcher, str) and matcher else "*"}
+        return {event: [{**group, "hooks": [entry]}]}
+    return {event: [entry]}
+
+
+def _updated_agy_config(
+    config: dict[str, Any], expected: dict[str, dict[str, Any]], known: set[str]
+) -> tuple[dict[str, Any], bool]:
+    """Owned keys come only from the state file; every other key is left alone."""
+    updated = copy.deepcopy(config)
+    for filename in known:
+        key = _agy_key(filename)
+        if key not in expected:
+            updated.pop(key, None)
+    for key, group in expected.items():
+        fresh = copy.deepcopy(group)
+        current = config.get(key)
+        if isinstance(current, dict):
+            # Group fields such as a user's `enabled: false` survive a re-pull.
+            fresh.update(
+                {k: copy.deepcopy(v) for k, v in current.items()
+                 if not isinstance(v, list) and k not in fresh}
+            )
+        updated[key] = fresh
+    return updated, updated != config
 
 
 def _owned_filename(group: Any, known: set[str]) -> str | None:
@@ -265,6 +314,14 @@ def _clear_wiring(harness: str, known: set[str]) -> bool:
     if harness == "claude-code":
         _write_claude_wiring({})
         return True
+    if harness == "antigravity-cli":
+        from hydra_cli.agy import read_hooks_config, write_hooks_config
+
+        path, config = read_hooks_config()
+        updated, changed = _updated_agy_config(config, {}, known)
+        if changed:
+            write_hooks_config(path, updated)
+        return changed
     path, config = _read_codex_config()
     updated, changed = _updated_codex_config(config, {}, known)
     if changed:
@@ -308,11 +365,16 @@ def run_pull(harness: str = "claude-code", *, adopt: bool = False) -> int:
 
     codex_path: Path | None = None
     codex_config: dict[str, Any] | None = None
-    if harness == "codex-cli":
+    if harness in ("codex-cli", "antigravity-cli"):
         try:
-            codex_path, codex_config = _read_codex_config()
+            if harness == "codex-cli":
+                codex_path, codex_config = _read_codex_config()
+            else:
+                from hydra_cli.agy import read_hooks_config
+
+                codex_path, codex_config = read_hooks_config()
         except (OSError, ValueError, json.JSONDecodeError) as exc:
-            print(f"  hooks pull [codex-cli] refused hooks file: {exc}", file=sys.stderr)
+            print(f"  hooks pull [{harness}] refused hooks file: {exc}", file=sys.stderr)
             return 1
 
     if not served:
@@ -340,6 +402,7 @@ def run_pull(harness: str = "claude-code", *, adopt: bool = False) -> int:
     wired_runtimes: set[str] = set()
     claude_wiring: dict[str, list[dict[str, Any]]] = {}
     codex_expected: dict[str, tuple[str, dict[str, Any]]] = {}
+    agy_expected: dict[str, dict[str, Any]] = {}
     counts = {"installed": 0, "retained": 0, "refused": 0}
 
     for name, spec in served.items():
@@ -368,6 +431,21 @@ def run_pull(harness: str = "claude-code", *, adopt: bool = False) -> int:
 
         suffix, interpreter = _RUNTIMES[runtime]
         filename = f"{name}{suffix}"
+        if (
+            harness == "antigravity-cli"
+            and codex_config is not None
+            and _agy_key(filename) in codex_config
+            and _agy_key(filename) not in {_agy_key(k) for k in known}
+            and not adopt
+        ):
+            print(
+                f"refused: hooks.json key {_agy_key(filename)!r} (unmanaged; rerun with "
+                "--adopt to take ownership)",
+                file=sys.stderr,
+            )
+            counts["refused"] += 1
+            refused.add(filename)
+            continue
         outcome = _install_script(
             hdir / filename, content, runtime, known, adopt=adopt
         )
@@ -381,6 +459,8 @@ def run_pull(harness: str = "claude-code", *, adopt: bool = False) -> int:
         group = _group(spec, entry)
         if harness == "claude-code":
             claude_wiring.setdefault(event, []).append(group)
+        elif harness == "antigravity-cli":
+            agy_expected[_agy_key(filename)] = _agy_spec(event, spec, entry)
         else:
             codex_expected[name] = (event, group)
 
@@ -388,6 +468,13 @@ def run_pull(harness: str = "claude-code", *, adopt: bool = False) -> int:
         changed = False
         if harness == "claude-code":
             _write_claude_wiring(claude_wiring)
+        elif harness == "antigravity-cli":
+            assert codex_path is not None and codex_config is not None
+            updated, changed = _updated_agy_config(codex_config, agy_expected, known)
+            if changed:
+                from hydra_cli.agy import write_hooks_config
+
+                write_hooks_config(codex_path, updated)
         else:
             assert codex_path is not None and codex_config is not None
             updated, changed = _updated_codex_config(

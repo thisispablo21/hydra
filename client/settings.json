@@ -7,7 +7,7 @@
           {
             "type": "command",
             "command": "cd __HYDRA_REPO_PATH__ && git pull --ff-only 2>/dev/null && bash client/setup.sh 2>/dev/null || true",
-            "timeout": 10
+            "timeout": 15
           },
           {
             "type": "command",
@@ -27,6 +27,16 @@
           {
             "type": "command",
             "command": "python -m hydra_cli event || exit 1",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -m hydra_cli capture-remote-url; [ $? = 1 ] && exit 1; exit 0",
             "timeout": 5
           }
         ]

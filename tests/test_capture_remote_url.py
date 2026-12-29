@@ -375,3 +375,36 @@ def test_recent_real_transcripts_still_yield_a_url():
         " no URL - the transcript shape has probably changed. Run"
         " `python -m hydra_cli doctor`."
     )
+
+
+# --- resume: SessionEnd nulls the URL; capture restores it before the first Stop ---
+
+SETTINGS = Path(__file__).resolve().parent.parent / "client" / "settings.json"
+
+
+def test_capture_is_wired_on_session_start_resume_only():
+    """Resume reuses the bridge id, so the pre-exit record is already the live URL;
+    without this group the link stays missing until the first turn's Stop."""
+    groups = json.loads(SETTINGS.read_text())["hooks"]["SessionStart"]
+    wired = [g for g in groups
+             if any("hydra_cli capture-remote-url" in h.get("command", "")
+                    for h in g["hooks"])]
+    assert len(wired) == 1
+    assert wired[0]["matcher"] == "resume"
+    stop_cmd = next(h["command"] for g in json.loads(SETTINGS.read_text())["hooks"]["Stop"]
+                    for h in g["hooks"] if "capture-remote-url" in h.get("command", ""))
+    assert wired[0]["hooks"][0]["command"] == stop_cmd
+
+
+def test_cmd_on_resume_puts_the_pre_exit_bridge_url(tmp_path: Path):
+    p = tmp_path / "resumed.jsonl"
+    _write_jsonl(p, [
+        *_fixture_lines("shape_b_bridge_session.jsonl"),
+        {"type": "attachment", "attachment": {"type": "hook_success",
+                                              "hookName": "SessionStart:resume"}},
+    ])
+    payload = json.dumps({"session_id": "sess-xyz", "transcript_path": str(p),
+                          "hook_event_name": "SessionStart", "source": "resume"})
+    calls, err, code = _run(payload, tmp_path)
+    assert calls[0][0] == ("/api/sessions/sess-xyz/remote-control-url", {"url": URL_BETA})
+    assert (err, code) == ("", 0)

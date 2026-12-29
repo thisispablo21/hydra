@@ -356,3 +356,101 @@ def test_topic_catalog_write_requires_flow(tmp_path):
     assert run_guard(json.dumps(payload), {}, home=tmp_path) is not None
     payload['tool_input']['command'] += ' --flow sync'
     assert run_guard(json.dumps(payload), {}, home=tmp_path) is None
+
+
+# agy PreToolUse payload as captured from agy 1.5.16 (paths synthetic).
+def agy_payload(name: str, args: dict[str, Any], *, cwd: Path) -> str:
+    return json.dumps(
+        {
+            "conversationId": "11755109-a77f-438c-a786-6f967d910201",
+            "cwd": str(cwd),
+            "hookEventName": "PreToolUse",
+            "modelName": "gemini-3.8-flash-low",
+            "stepIdx": 3,
+            "toolCall": {"args": args, "id": "call_1", "name": name},
+            "workspacePaths": [str(cwd)],
+        }
+    )
+
+
+@pytest.mark.parametrize("name", ["write_file", "edit_file"])
+def test_agy_file_tools_deny_memory_targets(tmp_path: Path, name: str) -> None:
+    target = memory_dir(tmp_path) / "foo.md"
+    stdin = agy_payload(name, {"Path": str(target), "Content": "x"}, cwd=tmp_path)
+    assert run_guard(stdin, {}, home=tmp_path) is not None
+    other = agy_payload(name, {"Path": str(tmp_path / "x.md")}, cwd=tmp_path)
+    assert run_guard(other, {}, home=tmp_path) is None
+
+
+def test_agy_run_command_uses_bash_rules_and_its_cwd_arg(tmp_path: Path) -> None:
+    memory = memory_dir(tmp_path)
+    write = agy_payload("run_command", {"CommandLine": "hydra memory create --name x"},
+                        cwd=tmp_path)
+    assert run_guard(write, {}, home=tmp_path) is not None
+    relative = agy_payload(
+        "run_command", {"CommandLine": "rm foo.md", "Cwd": str(memory)}, cwd=tmp_path
+    )
+    assert run_guard(relative, {}, home=tmp_path) is not None
+    read = agy_payload("run_command", {"CommandLine": f"cat {memory}/foo.md"}, cwd=tmp_path)
+    assert run_guard(read, {}, home=tmp_path) is None
+
+
+@pytest.mark.parametrize(
+    "stdin_text",
+    [
+        json.dumps({"toolCall": None}),
+        json.dumps({"toolCall": {"name": "run_command"}}),
+        json.dumps({"toolCall": {"name": "read_file", "args": {"Path": "/x"}}}),
+    ],
+)
+def test_agy_unexpected_payloads_fail_open(tmp_path: Path, stdin_text: str) -> None:
+    assert run_guard(stdin_text, {}, home=tmp_path) is None
+
+
+def _run_agy_guard(stdin: str, home: Path) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, "PYTHONPATH": str(ROOT / "client"), "HOME": str(home)}
+    env.pop("CLAUDE_CONFIG_DIR", None)
+    return subprocess.run(
+        [sys.executable, "-m", "hydra_cli", "guard", "--harness", "antigravity-cli"],
+        input=stdin,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+
+
+def test_agy_module_entry_always_emits_a_decision(tmp_path: Path) -> None:
+    # agy 1.5.16 denies the tool call on `{}` or a non-zero exit, so every path
+    # must exit 0 with an explicit decision.
+    target = memory_dir(tmp_path) / "foo.md"
+    denied = _run_agy_guard(agy_payload("write_file", {"Path": str(target)}, cwd=tmp_path),
+                            tmp_path)
+    assert denied.returncode == 0
+    reply = json.loads(denied.stdout)
+    assert reply["decision"] == "deny" and "human-gated" in reply["reason"]
+
+    for stdin in ("not json", "", agy_payload("run_command", {"CommandLine": "ls"}, cwd=tmp_path)):
+        result = _run_agy_guard(stdin, tmp_path)
+        assert result.returncode == 0
+        assert json.loads(result.stdout) == {"decision": "ask"}
+
+
+def test_agy_wired_command_answers_ask_when_hydra_cli_cannot_run(tmp_path: Path) -> None:
+    from hydra_cli.agy import _HOOKS
+
+    command = _HOOKS["PreToolUse"][0]["hooks"][0]["command"]
+    stub = tmp_path / "bin" / "python"
+    stub.parent.mkdir()
+    stub.write_text("#!/bin/sh\nexit 1\n")
+    stub.chmod(0o755)
+    result = subprocess.run(
+        ["sh", "-c", command],
+        input="{}",
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PATH": f"{stub.parent}:{os.environ['PATH']}"},
+        check=False,
+    )
+    assert result.returncode == 0
+    assert json.loads(result.stdout) == {"decision": "ask"}

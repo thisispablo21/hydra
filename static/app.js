@@ -117,6 +117,7 @@ function handleEvent(data) {
                 break;
             case "SessionEnd":
                 s.status = "ended";
+                s.remote_control_url = null;  // server cleared it; the link is dead
                 break;
             case "Stop":
                 s.status = "idle";

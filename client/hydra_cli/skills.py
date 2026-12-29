@@ -11,7 +11,7 @@ from typing import Any
 
 from hydra_cli import api
 
-HARNESSES = ("claude-code", "codex-cli")
+HARNESSES = ("claude-code", "codex-cli", "antigravity-cli")
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 
 
@@ -28,11 +28,17 @@ def agents_skills_dir() -> Path:
     return Path.home() / ".agents" / "skills"
 
 
+def gemini_dir() -> Path:
+    return Path.home() / ".gemini"
+
+
 def instructions_path(harness: str) -> Path:
     if harness == "claude-code":
         return claude_dir() / "CLAUDE.md"
     if harness == "codex-cli":
         return codex_home() / "AGENTS.md"
+    if harness == "antigravity-cli":
+        return gemini_dir() / "GEMINI.md"
     raise ValueError(f"unsupported harness: {harness}")
 
 
@@ -41,6 +47,8 @@ def skills_dir(harness: str) -> Path:
         return claude_dir() / "skills"
     if harness == "codex-cli":
         return agents_skills_dir()
+    if harness == "antigravity-cli":
+        return gemini_dir() / "config" / "skills"
     raise ValueError(f"unsupported harness: {harness}")
 
 
@@ -167,7 +175,8 @@ def _targets(harness: str, name: str, spec: dict[str, Any]) -> list[tuple[Path, 
     if not isinstance(text, str):
         raise ValueError(f"malformed skill payload: {name}")
     root = skills_dir(harness) / name
-    if harness == "claude-code":
+    # agy reads the same `disable-model-invocation` frontmatter key as Claude.
+    if harness in ("claude-code", "antigravity-cli"):
         return [(root / "SKILL.md", _claude_skill(text, implicit=implicit, path=root / "SKILL.md"))]
     return [
         (root / "SKILL.md", text.encode()),
